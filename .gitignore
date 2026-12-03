@@ -1,0 +1,24 @@
+# 运行数据与敏感凭据（绝不提交入库）
+data/
+*.db
+*.db-wal
+*.db-shm
+wb_refresh_tokens.json
+WORKBUDDY_ACCESS_TOKEN.txt
+wb_login_result.json
+workbuddy_benefit_state.json
+workbuddy_sign_retry.json
+install.conf
+.env
+.env.*
+
+# 运行环境与缓存
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.log
+.DS_Store
+Thumbs.db
