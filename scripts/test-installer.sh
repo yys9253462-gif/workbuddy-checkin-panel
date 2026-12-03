@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WorkBuddy 自动签到面板 · 一键安装脚本端到端自动化回归套件（仅在测试机运行）
+# WorkBuddy 自动签到面板 · 一键安装脚本全量自动化回归套件（含虚拟终端交互菜单测试，仅在测试机运行）
 set -euo pipefail
 
 SRC_DIR="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -7,6 +7,8 @@ INSTALLER="$SRC_DIR/install.sh"
 STAMP="$$"
 TEST_DIR="/opt/wb-panel-test-${STAMP}"
 TEST_SVC="wb-panel-test-${STAMP}"
+MENU_DIR="/opt/wb-panel-menu-${STAMP}"
+MENU_SVC="wb-panel-menu-${STAMP}"
 TEST_PASS="TestPass_2026!"
 NEW_PASS="NewPass_2026_OK!"
 PWN_MARKER="/tmp/wb_pwned_${STAMP}"
@@ -18,24 +20,27 @@ pass() { PASS=$((PASS + 1)); printf '  [通过] %s\n' "$*"; }
 fail() { FAIL=$((FAIL + 1)); printf '  [失败] %s\n' "$*"; }
 
 cleanup() {
-  systemctl stop "$TEST_SVC" 2>/dev/null || true
-  systemctl disable "$TEST_SVC" 2>/dev/null || true
-  rm -f "/etc/systemd/system/${TEST_SVC}.service" "$PWN_MARKER"
+  local svc
+  for svc in "$TEST_SVC" "$MENU_SVC"; do
+    systemctl stop "$svc" 2>/dev/null || true
+    systemctl disable "$svc" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${svc}.service"
+  done
   systemctl daemon-reload 2>/dev/null || true
-  rm -rf "$TEST_DIR"
+  rm -rf "$TEST_DIR" "$MENU_DIR" "$PWN_MARKER" "/tmp/wb_inst_${STAMP}.log" "/tmp/wb_upg_${STAMP}.log" "/tmp/wb_menu_${STAMP}.log"
 }
 trap cleanup EXIT
 
-printf '=== 开始运行一键安装脚本回归套件（测试服务：%s） ===\n' "$TEST_SVC"
+printf '=== 开始运行一键安装脚本全量回归套件（CLI + 交互菜单，测试标识：%s） ===\n' "$STAMP"
 
 # 1. 语法检查
 if bash -n "$INSTALLER"; then pass "bash -n 语法检查"; else fail "bash -n 语法检查"; fi
 
 # 2. 帮助输出
-if bash "$INSTALLER" --help 2>&1 | grep -qF -e "--reset-password"; then
-  pass "--help 参数说明完整"
+if bash "$INSTALLER" --help 2>&1 | grep -qF -e "wbcheckin"; then
+  pass "--help 包含新手菜单与快捷命令说明"
 else
-  fail "--help 缺少关键参数说明"
+  fail "--help 缺少关键说明"
 fi
 
 # 3. 参数拼写纠错
@@ -71,12 +76,12 @@ else
   fail "--dry-run 产生了意外文件或失败"
 fi
 
-# 6. 真实隔离安装
+# 6. 非交互模式真实隔离安装
 if bash "$INSTALLER" --yes --dir "$TEST_DIR" --service-name "$TEST_SVC" --source-dir "$SRC_DIR" \
      --port auto --bind 127.0.0.1 --no-domain --password "$TEST_PASS" >/tmp/wb_inst_${STAMP}.log 2>&1; then
-  pass "真实隔离安装执行成功"
+  pass "非交互隔离安装执行成功"
 else
-  fail "真实隔离安装失败（尾行：$(tail -n 12 /tmp/wb_inst_${STAMP}.log | tr '\n' ' ')）"
+  fail "非交互隔离安装失败（尾行：$(tail -n 12 /tmp/wb_inst_${STAMP}.log | tr '\n' ' ')）"
 fi
 
 PORT="$(awk -F= '/^SAVED_PORT=/{print $2}' "$TEST_DIR/install.conf" 2>/dev/null || true)"
@@ -128,7 +133,7 @@ else
   fail "发生配置文件命令注入！"
 fi
 
-# 11. 幂等重跑与原地升级
+# 11. 原地升级
 if bash "$TEST_DIR/install.sh" --upgrade --yes --source-dir "$SRC_DIR" >/tmp/wb_upg_${STAMP}.log 2>&1; then
   pass "--upgrade 带健康门禁升级通过"
 else
@@ -150,7 +155,7 @@ else
   fail "--reset-password 执行失败"
 fi
 
-# 13. 默认卸载保留数据目录，重装后配置仍在
+# 13. 默认卸载保留数据 + 重装恢复 + 彻底清空卸载
 printf 'keep-marker\n' > "$TEST_DIR/data/keep_check.txt"
 if bash "$TEST_DIR/install.sh" --uninstall --yes >/dev/null 2>&1 \
    && [ ! -f "/etc/systemd/system/${TEST_SVC}.service" ] \
@@ -160,7 +165,6 @@ else
   fail "默认卸载未按预期保留 data/ 或残留服务文件"
 fi
 
-# 14. 重新安装并彻底清空卸载
 if bash "$INSTALLER" --yes --dir "$TEST_DIR" --service-name "$TEST_SVC" --source-dir "$SRC_DIR" \
      --port auto --bind 127.0.0.1 --no-domain >/dev/null 2>&1 \
    && [ -f "$TEST_DIR/data/keep_check.txt" ] \
@@ -172,6 +176,43 @@ else
   fail "重装恢复或 --purge 彻底卸载失败"
 fi
 
-rm -f "/tmp/wb_inst_${STAMP}.log" "/tmp/wb_upg_${STAMP}.log"
+# 14. 真实虚拟终端（PTY）新手交互式主菜单端到端验证：
+#     选 4(环境自检) → 回车 → 选 1(一键极速安装) → 回车 → 选 1(查看状态) → 回车 → 选 3(重启服务) → 回车 → 选 8(备份数据) → 回车 → 选 9(卸载: 中文回答「是」+「是」彻底清空) → 回车 → 选 0(退出)
+if command -v script >/dev/null 2>&1; then
+  before_bak="$(ls -1 /root/wb-checkin-backup-*.tar.gz 2>/dev/null || true)"
+  menu_cmd="bash '$INSTALLER' --menu --dir '$MENU_DIR' --service-name '$MENU_SVC' --source-dir '$SRC_DIR'"
+  if printf '4\n\n1\n\n1\n\n3\n\n8\n\n9\n是\n是\n\n0\n' | timeout 180 script -qec "$menu_cmd" /dev/null >/tmp/wb_menu_${STAMP}.log 2>&1; then
+    menu_out="$(cat /tmp/wb_menu_${STAMP}.log)"
+    if printf '%s' "$menu_out" | grep -qF -e "服务器环境自检结果" \
+       && printf '%s' "$menu_out" | grep -qF -e "安装完成" \
+       && printf '%s' "$menu_out" | grep -qF -e "本地健康探针：正常响应" \
+       && printf '%s' "$menu_out" | grep -qF -e "打包备份至" \
+       && [ ! -d "$MENU_DIR" ] \
+       && [ ! -f "/etc/systemd/system/${MENU_SVC}.service" ]; then
+      pass "PTY 交互式新手大菜单全链路通过（自检→极速安装→状态→重启→备份→中文确认彻底卸载）"
+    else
+      fail "PTY 交互式大菜单关键输出缺失或卸载残留（尾行：$(tail -n 20 /tmp/wb_menu_${STAMP}.log | tr '\n' ' ')）"
+    fi
+  else
+    fail "PTY 交互式大菜单执行超时或报错（尾行：$(tail -n 20 /tmp/wb_menu_${STAMP}.log | tr '\n' ' ')）"
+  fi
+  # 清理本次菜单测试新产生的备份文件，保持测试机零残留
+  after_bak="$(ls -1 /root/wb-checkin-backup-*.tar.gz 2>/dev/null || true)"
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    if ! printf '%s\n' "$before_bak" | grep -qxF "$f"; then
+      perm_b="$(stat -c '%a' "$f" 2>/dev/null || echo '')"
+      if [ "$perm_b" = "600" ]; then
+        pass "菜单备份压缩包权限为 600 且已自动清理测试残留"
+      else
+        fail "菜单备份压缩包权限异常：$perm_b"
+      fi
+      rm -f "$f"
+    fi
+  done <<< "$after_bak"
+else
+  printf '  [跳过] 未检测到 script(1) 工具，跳过 PTY 菜单测试\n'
+fi
+
 printf '=== 回归完成：通过 %d 项，失败 %d 项 ===\n' "$PASS" "$FAIL"
 exit "$FAIL"
