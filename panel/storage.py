@@ -2,9 +2,11 @@
 """数据持久化层：配置管理、令牌保险库、运行记录数据库与会话存储。"""
 
 import base64
+import contextlib
 import copy
 import datetime
 import json
+import math
 import os
 import re
 import secrets
@@ -12,6 +14,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 # 北京时区常量（固定东八区，避免依赖系统时区数据包）
@@ -23,6 +26,15 @@ ALLOWED_ISSUERS = {
     "https://www.workbuddy.cn/auth/realms/copilot",
     "https://copilot.tencent.com/auth/realms/copilot",
 }
+
+# 标准三段式令牌字符集校验（防止夹杂空格、换行或控制字符）
+JWT_STRICT_RE = re.compile(r"^eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+$")
+# 账号标识非法控制字符检测
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+# 仅在明显分隔多条凭据时才把 @ 视为换行，避免误拆邮箱账号
+AT_TOKEN_SEP_RE = re.compile(r"@(?=(?:eyJ|\+?\d{6,15}:))")
+# 运行日志落库上限（防止异常脚本刷屏撑爆数据库）
+MAX_STORED_LOG_CHARS = 2 * 1024 * 1024
 
 # 默认定时计划（北京时间）：覆盖晨签、午检与 23:00-08:00 夜猫子窗口
 DEFAULT_SCHEDULES = [
@@ -97,6 +109,12 @@ NOTIFY_SECRET_FIELDS = {
     "dingtalk_secret",
 }
 
+# 须为网络地址的推送字段集合（企业微信允许仅填密钥或完整地址，单独校验）
+NOTIFY_STRICT_URL_FIELDS = {
+    "bark_url": "苹果端推送地址",
+    "dingtalk_webhook": "钉钉机器人回调地址",
+}
+
 
 def now_shanghai() -> datetime.datetime:
     """获取当前北京时间对象。"""
@@ -126,6 +144,91 @@ def mask_secret_preview(value: str) -> str:
     if len(text) <= 8:
         return "*" * len(text)
     return f"{text[:4]}****{text[-4:]}"
+
+
+def _safe_unix_ts(value) -> int:
+    """安全将载荷时间字段转换为整数秒级时间戳，异常或溢出返回 0。"""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(num) or num <= 0:
+        return 0
+    # 兼容误传毫秒级时间戳并防止超出平台 datetime 范围
+    if num > 10**12:
+        num = num / 1000.0
+    if num > 32503680000:  # 公元 3000 年上限
+        return 0
+    return int(num)
+
+
+def _format_ts_shanghai(ts: int) -> str:
+    """安全将时间戳格式化为北京时间，异常返回空字符串。"""
+    if ts <= 0:
+        return ""
+    try:
+        return datetime.datetime.fromtimestamp(ts, TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _parse_int_in_range(raw, default: int, min_val: int, max_val: int, label: str) -> int:
+    """严格校验整数范围（拒绝布尔值、非有限数及非数字文本）。"""
+    val = default if raw is None else raw
+    if isinstance(val, bool):
+        raise ValueError(f"{label}须为整数")
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"{label}须为整数")
+        num = int(val)
+    else:
+        try:
+            text = str(val).strip()
+            if not text:
+                raise ValueError("空值")
+            num = int(text)
+        except (TypeError, ValueError):
+            raise ValueError(f"{label}格式不正确，请输入整数")
+    if num < min_val or num > max_val:
+        raise ValueError(f"{label}须在 {min_val} 至 {max_val} 之间")
+    return num
+
+
+def _parse_float_in_range(raw, default: float, min_val: float, max_val: float, label: str) -> float:
+    """严格校验浮点数范围（拒绝布尔值、非数 NaN 与无穷大）。"""
+    val = default if raw is None else raw
+    if isinstance(val, bool):
+        raise ValueError(f"{label}须为有效数值")
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label}格式不正确，请输入数值")
+    if not math.isfinite(num):
+        raise ValueError(f"{label}须为有效数值")
+    if num < min_val or num > max_val:
+        raise ValueError(f"{label}须在 {min_val:.1f} 至 {max_val:.1f} 之间")
+    return num
+
+
+def _validate_http_url(url: str, label: str) -> None:
+    """校验推送回调地址必须为合法的 http 或 https 地址。"""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{label}格式不正确，须以 http:// 或 https:// 开头并包含有效主机名")
+
+
+def _validate_account_key(phone: str) -> str:
+    """校验并清洗账号键名，阻断路径穿越与控制字符。"""
+    key = str(phone or "").strip()
+    if not key:
+        raise ValueError("账号手机号不能为空")
+    if len(key) > 64:
+        raise ValueError("账号标识长度不能超过 64 个字符")
+    if CONTROL_CHAR_RE.search(key) or "/" in key or "\\" in key or ".." in key:
+        raise ValueError("账号标识包含非法字符，请填写正确的手机号或账号名称")
+    return key
 
 
 def decode_jwt_payload(token: str) -> dict:
@@ -159,19 +262,16 @@ def inspect_token_meta(token: str) -> dict:
             "days_left": None,
             "expired": False,
         }
-    is_jwt = tok.startswith("eyJ") and tok.count(".") == 2
+    is_jwt = bool(JWT_STRICT_RE.match(tok))
     payload = decode_jwt_payload(tok) if is_jwt else {}
-    exp_ts = int(payload.get("exp") or 0)
-    iat_ts = int(payload.get("iat") or 0)
+    exp_ts = _safe_unix_ts(payload.get("exp"))
+    iat_ts = _safe_unix_ts(payload.get("iat"))
     now_ts = int(time.time())
-    exp_str = ""
-    iat_str = ""
+    iat_str = _format_ts_shanghai(iat_ts)
+    exp_str = _format_ts_shanghai(exp_ts)
     days_left = None
     expired = False
-    if iat_ts > 0:
-        iat_str = datetime.datetime.fromtimestamp(iat_ts, TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M")
     if exp_ts > 0:
-        exp_str = datetime.datetime.fromtimestamp(exp_ts, TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M")
         days_left = round((exp_ts - now_ts) / 86400.0, 1)
         expired = exp_ts <= now_ts
     return {
@@ -195,28 +295,41 @@ def validate_credential_pair(access_token: str, refresh_token: str) -> list:
     rt = str(refresh_token or "").strip()
     if not at and not rt:
         return ["访问令牌与刷新令牌不能同时为空"]
-    for label, tok, expected_typ in (
-        ("访问令牌", at, "Bearer"),
-        ("刷新令牌", rt, "Offline"),
+    payloads = {}
+    for key_name, label, tok, expected_typ in (
+        ("at", "访问令牌", at, "Bearer"),
+        ("rt", "刷新令牌", rt, "Offline"),
     ):
         if not tok:
             continue
         if "$wbEncrypted" in tok or '"envelope"' in tok:
             errors.append(f"{label}是新版客户端加密信封，无法直接导入，请改用面板内的短信验证码登录")
             continue
-        if not tok.startswith("eyJ") or tok.count(".") != 2:
-            errors.append(f"{label}格式不正确（应为标准三段式令牌，当前长度 {len(tok)}）")
+        if not JWT_STRICT_RE.match(tok):
+            errors.append(f"{label}格式不正确（应为标准三段式令牌且不能含空格换行，当前长度 {len(tok)}）")
             continue
         payload = decode_jwt_payload(tok)
         if not payload:
             errors.append(f"{label}内容损坏，无法解析载荷")
             continue
+        payloads[key_name] = payload
         typ = str(payload.get("typ") or "")
         iss = str(payload.get("iss") or "")
         if typ and typ != expected_typ:
             errors.append(f"{label}类型异常（期望 {expected_typ}，实际为 {typ}），可能把两个令牌填反了")
         if iss and iss not in ALLOWED_ISSUERS:
             errors.append(f"{label}签发域不受国内版支持：{iss[:80]}")
+
+    # 若同时提供访问令牌与刷新令牌且两者都有用户主体标识，校验是否属于同一账号
+    if "at" in payloads and "rt" in payloads:
+        at_sub = str(payloads["at"].get("sub") or "").strip()
+        rt_sub = str(payloads["rt"].get("sub") or "").strip()
+        at_user = str(payloads["at"].get("preferred_username") or "").strip()
+        rt_user = str(payloads["rt"].get("preferred_username") or "").strip()
+        if at_sub and rt_sub and at_sub != rt_sub:
+            errors.append("访问令牌与刷新令牌的用户主体不一致，可能混填了两个不同账号的凭据")
+        elif at_user and rt_user and at_user != rt_user:
+            errors.append("访问令牌与刷新令牌所属账号不一致，可能混填了两个不同账号的凭据")
     return errors
 
 
@@ -224,7 +337,8 @@ def parse_credential_lines(raw_text: str) -> tuple:
     """解析多行导入文本，返回 (合法账号列表, 错误明细列表)。"""
     valid_items = []
     errors = []
-    text = str(raw_text or "").replace("@", "\n")
+    normalized = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = AT_TOKEN_SEP_RE.sub("\n", normalized)
     for idx, line in enumerate(text.splitlines(), 1):
         item = line.strip().strip('"').strip("'").strip()
         if not item or item.startswith("#"):
@@ -232,6 +346,9 @@ def parse_credential_lines(raw_text: str) -> tuple:
         if "$wbEncrypted" in item or '"envelope"' in item:
             errors.append(f"第 {idx} 行是新版客户端加密信封，请使用短信验证码登录获取明文凭据")
             continue
+        # 兼容中文全角冒号误输入（仅在不影响载荷字符的前提下做分段辅助）
+        if ":" not in item and "：" in item:
+            item = item.replace("：", ":")
         parts = item.split(":", 2)
         phone, at, rt = "", "", ""
         if len(parts) == 3:
@@ -242,7 +359,12 @@ def parse_credential_lines(raw_text: str) -> tuple:
                 at, rt = left, right
                 phone = str(decode_jwt_payload(at).get("preferred_username") or "").strip()
             else:
-                phone, rt = left, right
+                phone = left
+                right_meta = inspect_token_meta(right)
+                if right_meta["typ"] == "Bearer":
+                    at = right
+                else:
+                    rt = right
         else:
             meta = inspect_token_meta(item)
             if meta["typ"] == "Offline":
@@ -260,6 +382,11 @@ def parse_credential_lines(raw_text: str) -> tuple:
             phone = str(decode_jwt_payload(rt).get("preferred_username") or "").strip()
         if not phone:
             errors.append(f"第 {idx} 行缺少手机号且无法从令牌反推，请补充「手机号:」前缀")
+            continue
+        try:
+            phone = _validate_account_key(phone)
+        except ValueError as exc:
+            errors.append(f"第 {idx} 行：{exc}")
             continue
         pair_errors = validate_credential_pair(at, rt)
         if pair_errors:
@@ -310,7 +437,7 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 class PanelStore:
-    """面板统一数据访问对象（线程安全）。"""
+    """面板统一数据访问对象（线程安全，数据库连接自动回收）。"""
 
     def __init__(self, data_dir: str):
         self.data_dir = Path(data_dir).resolve()
@@ -334,16 +461,23 @@ class PanelStore:
         if not self.vault_path.exists():
             _atomic_write_json(self.vault_path, {}, 0o600)
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self):
+        """以受控上下文打开 SQLite 连接，退出时必然提交或回滚并显式关闭连接。"""
         conn = sqlite3.connect(str(self.db_path), timeout=15)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock:
             with self._connect() as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS runs (
@@ -402,6 +536,14 @@ class PanelStore:
             _atomic_write_json(self.config_path, merged, 0o600)
             return merged
 
+    def update_auth_password(self, salt_hex: str, hash_hex: str) -> None:
+        """在内部互斥锁保护下原子更新管理员密码盐值与摘要。"""
+        with self._lock:
+            cfg = self.load_config()
+            cfg["auth"]["password_salt"] = str(salt_hex)
+            cfg["auth"]["password_hash"] = str(hash_hex)
+            self.save_config(cfg)
+
     def get_public_config(self) -> dict:
         """返回面向前端展示的脱敏配置（隐藏密码哈希与通知密钥原文）。"""
         cfg = self.load_config()
@@ -440,6 +582,7 @@ class PanelStore:
         valid_modes = {"full", "query", "refresh", "sign_retry"}
         cleaned = []
         seen_ids = set()
+        enabled_times = set()
         if not isinstance(schedules, list):
             raise ValueError("定时计划列表格式不正确")
         if len(schedules) > 24:
@@ -453,18 +596,23 @@ class PanelStore:
             mode = str(item.get("mode") or "full").strip()
             if mode not in valid_modes:
                 raise ValueError(f"不支持的执行模式：{mode}")
-            sid = str(item.get("id") or "").strip() or f"sch-{secrets.token_hex(4)}"
+            sid = CONTROL_CHAR_RE.sub("", str(item.get("id") or "").strip())[:48] or f"sch-{secrets.token_hex(4)}"
             if sid in seen_ids:
                 sid = f"{sid}-{idx}"
             seen_ids.add(sid)
-            name = str(item.get("name") or f"定时任务 {t_str}").strip()[:32]
+            name = CONTROL_CHAR_RE.sub("", str(item.get("name") or f"定时任务 {t_str}").strip())[:32] or f"定时任务 {t_str}"
+            is_enabled = bool(item.get("enabled", True))
+            if is_enabled:
+                if t_str in enabled_times:
+                    raise ValueError(f"存在重复的启用时间点（{t_str}），同一分钟仅支持配置一条启用计划")
+                enabled_times.add(t_str)
             cleaned.append(
                 {
                     "id": sid,
                     "name": name,
                     "time": t_str,
                     "mode": mode,
-                    "enabled": bool(item.get("enabled", True)),
+                    "enabled": is_enabled,
                 }
             )
         cleaned.sort(key=lambda x: x["time"])
@@ -481,24 +629,14 @@ class PanelStore:
         """校验并更新签到任务运行参数。"""
         if not isinstance(data, dict):
             raise ValueError("任务参数格式无效")
-        mp_gap = int(data.get("mp_gap", 45))
-        if mp_gap < 5 or mp_gap > 180:
-            raise ValueError("小程序对话间隔须在 5 至 180 秒之间")
-        action_gap = float(data.get("action_gap", 1.5))
-        if action_gap < 1.0 or action_gap > 10.0:
-            raise ValueError("写动作间隔须在 1.0 至 10.0 秒之间")
-        makeup_max = int(data.get("makeup_max_per_run", 0))
-        if makeup_max < 0 or makeup_max > 31:
-            raise ValueError("单次补签上限须在 0 至 31 之间")
-        timeout_min = int(data.get("run_timeout_minutes", 45))
-        if timeout_min < 5 or timeout_min > 180:
-            raise ValueError("单次超时时间须在 5 至 180 分钟之间")
-        keep_runs = int(data.get("keep_runs", 120))
-        if keep_runs < 10 or keep_runs > 1000:
-            raise ValueError("历史日志保留条数须在 10 至 1000 之间")
+        mp_gap = _parse_int_in_range(data.get("mp_gap"), 45, 5, 180, "小程序对话间隔（秒）")
+        action_gap = _parse_float_in_range(data.get("action_gap"), 1.5, 1.0, 10.0, "写动作间隔（秒）")
+        makeup_max = _parse_int_in_range(data.get("makeup_max_per_run"), 0, 0, 31, "单次补签上限")
+        timeout_min = _parse_int_in_range(data.get("run_timeout_minutes"), 45, 5, 180, "单次超时时间（分钟）")
+        keep_runs = _parse_int_in_range(data.get("keep_runs"), 120, 10, 1000, "历史日志保留条数")
 
-        tasks = str(data.get("tasks") or "").strip()[:300]
-        skip_tasks = str(data.get("skip_tasks") or "").strip()[:300]
+        tasks = CONTROL_CHAR_RE.sub("", str(data.get("tasks") or "").strip())[:300]
+        skip_tasks = CONTROL_CHAR_RE.sub("", str(data.get("skip_tasks") or "").strip())[:300]
         with self._lock:
             cfg = self.load_config()
             cfg["task_options"] = {
@@ -523,7 +661,32 @@ class PanelStore:
         policy = str(data.get("policy") or "fail").strip()
         if policy not in {"fail", "always", "off"}:
             raise ValueError("通知策略只能为 fail / always / off")
-        clear_fields = set(data.get("clear_fields") or [])
+        raw_clear = data.get("clear_fields")
+        if raw_clear is None:
+            clear_fields = set()
+        elif isinstance(raw_clear, list):
+            clear_fields = {str(x) for x in raw_clear}
+        else:
+            raise ValueError("清空字段清单格式不正确")
+
+        validated_updates = {}
+        for field in NOTIFY_SECRET_FIELDS:
+            if field in clear_fields:
+                continue
+            if field in data:
+                val = str(data.get(field) or "").strip()
+                if not val:
+                    continue
+                if CONTROL_CHAR_RE.search(val):
+                    raise ValueError(f"通知配置项（{field}）包含非法换行或控制字符")
+                if len(val) > 512:
+                    raise ValueError(f"通知配置项（{field}）长度超限")
+                if field in NOTIFY_STRICT_URL_FIELDS:
+                    _validate_http_url(val, NOTIFY_STRICT_URL_FIELDS[field])
+                elif field == "wecom_webhook" and ("://" in val or val.lower().startswith("http")):
+                    _validate_http_url(val, "企业微信机器人回调地址")
+                validated_updates[field] = val
+
         with self._lock:
             cfg = self.load_config()
             notify = cfg.get("notify") or {}
@@ -531,10 +694,8 @@ class PanelStore:
             for field in NOTIFY_SECRET_FIELDS:
                 if field in clear_fields:
                     notify[field] = ""
-                elif field in data:
-                    val = str(data.get(field) or "").strip()
-                    if val:
-                        notify[field] = val
+                elif field in validated_updates:
+                    notify[field] = validated_updates[field]
             cfg["notify"] = notify
             self.save_config(cfg)
         return self.get_public_config()["notify"]
@@ -564,28 +725,55 @@ class PanelStore:
         enabled: bool = True,
         source: str = "sms",
     ) -> dict:
-        """新增或更新单个账号凭据（保留历史统计字段）。"""
-        key = str(phone or "").strip()
-        if not key:
-            raise ValueError("账号手机号不能为空")
+        """新增或更新单个账号凭据（保留历史统计字段，换发新凭据时自动清除旧失效状态）。"""
+        key = _validate_account_key(phone)
         errors = validate_credential_pair(access_token, refresh_token)
         if errors:
             raise ValueError("；".join(errors))
+        clean_at = str(access_token or "").strip()
+        clean_rt = str(refresh_token or "").strip()
+        clean_remark = CONTROL_CHAR_RE.sub("", str(remark or "").strip())[:40]
         with self._lock:
             vault = self.load_vault()
             old = vault.get(key) if isinstance(vault.get(key), dict) else {}
             now_min = now_shanghai().strftime("%Y-%m-%d %H:%M")
+
+            # 若只更新了访问令牌而未提供刷新令牌，且旧刷新令牌与新访问令牌同属该账号，则保留旧刷新令牌防丢失
+            if old and not clean_rt and clean_at:
+                old_rt = str(old.get("refresh_token") or "").strip()
+                if old_rt and not validate_credential_pair(clean_at, old_rt):
+                    clean_rt = old_rt
+
+            # 检测凭据是否实质更新：一旦重新登录、重导入或续期换发新令牌，必须解除旧的失效告警状态
+            creds_changed = bool(
+                old
+                and (
+                    (clean_at and clean_at != str(old.get("access_token") or ""))
+                    or (clean_rt and clean_rt != str(old.get("refresh_token") or ""))
+                )
+            )
+            old_status = str(old.get("last_status") or "")
+            if not old:
+                next_status = "pending"
+                next_message = "刚导入，尚未运行"
+            elif creds_changed and old_status in ("auth_failed", "error"):
+                next_status = "pending"
+                next_message = "凭据已更新，等待下次执行"
+            else:
+                next_status = old_status or "pending"
+                next_message = str(old.get("last_message") or "刚导入，尚未运行")
+
             vault[key] = {
                 "phone": key,
-                "access_token": str(access_token or "").strip(),
-                "refresh_token": str(refresh_token or "").strip(),
+                "access_token": clean_at,
+                "refresh_token": clean_rt,
                 "updated": now_min,
-                "enabled": bool(enabled) if old == {} else bool(old.get("enabled", True)),
-                "remark": str(remark).strip()[:40] if remark else str(old.get("remark") or ""),
+                "enabled": bool(enabled) if not old else bool(old.get("enabled", True)),
+                "remark": clean_remark if clean_remark else str(old.get("remark") or ""),
                 "source": source,
                 "added_at": old.get("added_at") or now_str(),
-                "last_status": old.get("last_status") or "pending",
-                "last_message": old.get("last_message") or "刚导入，尚未运行",
+                "last_status": next_status,
+                "last_message": next_message,
                 "last_run_at": old.get("last_run_at") or "",
                 "last_summary": old.get("last_summary") or {},
             }
@@ -602,7 +790,7 @@ class PanelStore:
             if enabled is not None:
                 vault[key]["enabled"] = bool(enabled)
             if remark is not None:
-                vault[key]["remark"] = str(remark).strip()[:40]
+                vault[key]["remark"] = CONTROL_CHAR_RE.sub("", str(remark).strip())[:40]
             self.save_vault(vault)
             return self._serialize_account_public(key, vault[key])
 
@@ -626,9 +814,14 @@ class PanelStore:
         if not ent.get("enabled", True):
             health = "paused"
             health_label = "已暂停"
-        elif ent.get("last_status") == "auth_failed" or (at_meta["expired"] and (not rt_meta["present"] or rt_meta["expired"])):
+        elif ent.get("last_status") == "auth_failed" or (
+            at_meta["expired"] and (not rt_meta["present"] or rt_meta["expired"])
+        ) or (not at_meta["present"] and rt_meta["expired"]):
             health = "expired"
             health_label = "凭据失效"
+        elif rt_meta["present"] and rt_meta["expired"]:
+            health = "expiring"
+            health_label = "刷新已过期"
         elif rt_meta["present"] and rt_meta["days_left"] is not None and rt_meta["days_left"] <= 7:
             health = "expiring"
             health_label = "即将到期"
@@ -705,7 +898,7 @@ class PanelStore:
             return selected_keys
 
     def sync_back_from_engine_state(self, selected_keys: list, account_results: dict) -> None:
-        """执行结束后，把引擎轮换产生的新令牌与本次运行摘要安全回写进保险库。"""
+        """执行结束后，把引擎轮换产生的新令牌（经合法性校验）与本次运行摘要安全回写进保险库。"""
         with self._lock:
             vault = self.load_vault()
             refresh_file = self.state_dir / "wb_refresh_tokens.json"
@@ -727,15 +920,19 @@ class PanelStore:
                 if isinstance(eng, dict):
                     new_rt = str(eng.get("refresh_token") or "").strip()
                     new_at = str(eng.get("access_token") or "").strip()
-                    if new_rt and new_rt != vault[key].get("refresh_token"):
-                        vault[key]["refresh_token"] = new_rt
-                        changed = True
-                    if new_at and new_at != vault[key].get("access_token"):
-                        vault[key]["access_token"] = new_at
-                        changed = True
-                    if eng.get("updated") and eng.get("updated") != vault[key].get("updated"):
-                        vault[key]["updated"] = str(eng["updated"])
-                        changed = True
+                    cand_at = new_at or str(vault[key].get("access_token") or "")
+                    cand_rt = new_rt or str(vault[key].get("refresh_token") or "")
+                    # 仅在轮换出的凭据通过结构校验时回写，防止损坏文件覆盖有效凭据
+                    if (new_at or new_rt) and not validate_credential_pair(cand_at, cand_rt):
+                        if new_rt and new_rt != vault[key].get("refresh_token"):
+                            vault[key]["refresh_token"] = new_rt
+                            changed = True
+                        if new_at and new_at != vault[key].get("access_token"):
+                            vault[key]["access_token"] = new_at
+                            changed = True
+                        if eng.get("updated") and eng.get("updated") != vault[key].get("updated"):
+                            vault[key]["updated"] = str(eng["updated"])
+                            changed = True
 
                 res = account_results.get(key)
                 if isinstance(res, dict):
@@ -779,6 +976,15 @@ class PanelStore:
     ) -> None:
         """写入运行终态、统计结果与脱敏日志，并按配置清理过旧记录。"""
         keep_runs = int(self.load_config().get("task_options", {}).get("keep_runs", 120))
+        safe_log = str(log_text or "")
+        if len(safe_log) > MAX_STORED_LOG_CHARS:
+            head_len = MAX_STORED_LOG_CHARS // 4
+            tail_len = MAX_STORED_LOG_CHARS - head_len - 80
+            safe_log = (
+                safe_log[:head_len]
+                + "\n...[日志超出容量上限，中间部分已省略]...\n"
+                + safe_log[-tail_len:]
+            )
         with self._lock:
             with self._connect() as conn:
                 conn.execute(
@@ -796,7 +1002,7 @@ class PanelStore:
                         int(ok_accounts),
                         int(fail_accounts),
                         json.dumps(summary_dict or {}, ensure_ascii=False),
-                        log_text,
+                        safe_log,
                         int(run_id),
                     ),
                 )
@@ -907,13 +1113,23 @@ class PanelStore:
                 )
 
     def count_recent_failures(self, client_ip: str, window_seconds: int = 300) -> int:
+        """统计时间窗口内自最近一次成功登录以来的连续失败次数。"""
         cutoff = int(time.time()) - int(window_seconds)
+        ip_key = client_ip[:64]
         with self._connect() as conn:
+            last_ok = conn.execute(
+                """
+                SELECT MAX(id) AS max_id FROM login_attempts
+                WHERE client_ip=? AND attempted_at>=? AND success=1
+                """,
+                (ip_key, cutoff),
+            ).fetchone()
+            last_ok_id = int(last_ok["max_id"] or 0) if last_ok else 0
             row = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt FROM login_attempts
-                WHERE client_ip=? AND attempted_at>=? AND success=0
+                WHERE client_ip=? AND attempted_at>=? AND success=0 AND id>?
                 """,
-                (client_ip[:64], cutoff),
+                (ip_key, cutoff, last_ok_id),
             ).fetchone()
         return int(row["cnt"] if row else 0)

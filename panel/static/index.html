@@ -9,10 +9,10 @@
 <body>
   <!-- 顶部极细氛围光晕（克制通透，不喧宾夺主） -->
   <div class="ambient-glow" aria-hidden="true"></div>
-  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
 
   <!-- 登录遮罩层 -->
-  <section id="login-view" class="login-shell hidden">
+  <section id="login-view" class="login-shell hidden" aria-label="管理员登录">
     <div class="login-grid-bg" aria-hidden="true"></div>
     <div class="login-card">
       <div class="login-theme-corner">
@@ -40,17 +40,18 @@
         <span class="micro-pill">北京时间调度</span>
       </div>
 
-      <form id="login-form" class="stack-md">
+      <form id="login-form" class="stack-md" novalidate>
         <label class="field">
           <span>管理员密码</span>
           <div class="pwd-input-wrap">
             <input id="login-password" type="password" autocomplete="current-password" placeholder="输入安装时生成或自定义的密码" required>
-            <button id="btn-toggle-pwd" type="button" class="pwd-eye-btn" title="显示或隐藏密码" aria-label="显示或隐藏密码">
-              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            <button id="btn-toggle-pwd" type="button" class="pwd-eye-btn" title="显示或隐藏密码" aria-label="显示密码" aria-pressed="false">
+              <svg class="ico ico-eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              <svg class="ico ico-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
             </button>
           </div>
         </label>
-        <div id="login-error" class="alert alert-danger hidden"></div>
+        <div id="login-error" class="alert alert-danger hidden" role="alert"></div>
         <button id="login-submit" type="submit" class="btn btn-primary btn-lg btn-block">
           <span>进入控制台</span>
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
@@ -86,27 +87,27 @@
         </div>
 
         <nav class="nav-list" aria-label="主导航">
-          <button class="nav-item active" data-tab="overview">
+          <button type="button" class="nav-item active" data-tab="overview" aria-current="page">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
             <span class="nav-label">总览仪表盘</span>
             <kbd class="kbd">1</kbd>
           </button>
-          <button class="nav-item" data-tab="accounts">
+          <button type="button" class="nav-item" data-tab="accounts">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6m3-3h-6"/></svg>
             <span class="nav-label">账号与凭据</span>
             <span id="nav-badge-accounts" class="nav-count">0</span>
           </button>
-          <button class="nav-item" data-tab="schedule">
+          <button type="button" class="nav-item" data-tab="schedule">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
             <span class="nav-label">定时与策略</span>
             <kbd class="kbd">3</kbd>
           </button>
-          <button class="nav-item" data-tab="logs">
+          <button type="button" class="nav-item" data-tab="logs">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
             <span class="nav-label">执行日志</span>
             <kbd class="kbd">4</kbd>
           </button>
-          <button class="nav-item" data-tab="system">
+          <button type="button" class="nav-item" data-tab="system">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z"/><circle cx="12" cy="12" r="3"/></svg>
             <span class="nav-label">推送与系统</span>
             <kbd class="kbd">5</kbd>
@@ -143,13 +144,13 @@
           <p id="page-subtitle" class="muted">查看多账号资产、定时轨道与最近执行状态</p>
         </div>
         <div class="topbar-actions">
-          <div id="active-run-banner" class="run-pill hidden">
+          <div id="active-run-banner" class="run-pill hidden" role="status">
             <span class="pulse-dot"></span>
             <span id="active-run-text">任务运行中</span>
-            <button id="btn-banner-log" class="btn btn-xs btn-ghost">实时日志</button>
-            <button id="btn-banner-stop" class="btn btn-xs btn-danger">中止</button>
+            <button id="btn-banner-log" type="button" class="btn btn-xs btn-ghost">实时日志</button>
+            <button id="btn-banner-stop" type="button" class="btn btn-xs btn-danger">中止</button>
           </div>
-          <button id="btn-refresh-view" class="btn btn-ghost btn-sm" title="按快捷键 R 也可刷新">
+          <button id="btn-refresh-view" type="button" class="btn btn-ghost btn-sm" title="按快捷键 R 也可刷新">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
             <span>刷新</span>
             <kbd class="kbd">R</kbd>
@@ -159,6 +160,23 @@
 
       <!-- 面板 1：总览 -->
       <section id="tab-overview" class="tab-panel">
+        <!-- 令牌到期/失效预警横幅 -->
+        <div id="expiry-alert-banner" class="expiry-banner hidden" role="alert">
+          <div class="expiry-banner-body">
+            <span class="expiry-banner-icon" aria-hidden="true">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            </span>
+            <div class="expiry-banner-copy">
+              <strong id="expiry-banner-title">凭据健康预警</strong>
+              <p id="expiry-banner-desc" class="muted"></p>
+            </div>
+          </div>
+          <div class="btn-group">
+            <button id="btn-expiry-refresh-all" type="button" class="btn btn-xs btn-secondary">刷新全部令牌</button>
+            <button id="btn-expiry-inspect" type="button" class="btn btn-xs btn-primary">查看预警账号</button>
+          </div>
+        </div>
+
         <!-- 核心指标仪表卡 -->
         <div class="stat-grid">
           <article class="stat-card">
@@ -179,7 +197,7 @@
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
               </span>
             </div>
-            <div id="stat-health" class="stat-value">0 正常</div>
+            <div id="stat-health" class="stat-value">0 / 0</div>
             <div class="mini-progress-track"><div id="stat-health-bar" class="mini-progress-fill" style="width:0%"></div></div>
             <div id="stat-health-sub" class="stat-sub muted">含刷新令牌到期预警</div>
           </article>
@@ -217,19 +235,19 @@
               </div>
             </div>
             <div class="command-btn-row">
-              <button class="btn btn-primary" data-quick-run="full">
+              <button type="button" class="btn btn-primary" data-quick-run="full">
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>
                 <span>立即全流程签到</span>
               </button>
-              <button class="btn btn-secondary" data-quick-run="query">
+              <button type="button" class="btn btn-secondary" data-quick-run="query">
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
                 <span>仅查询资产</span>
               </button>
-              <button class="btn btn-secondary" data-quick-run="refresh">
+              <button type="button" class="btn btn-secondary" data-quick-run="refresh">
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
                 <span>刷新全部令牌</span>
               </button>
-              <button class="btn btn-ghost" data-quick-run="sign_retry">
+              <button type="button" class="btn btn-ghost" data-quick-run="sign_retry">
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4"/></svg>
                 <span>补签重试</span>
               </button>
@@ -254,10 +272,18 @@
             <h3>账号资产与凭据寿命</h3>
             <span id="overview-total-credits" class="credit-sum-chip hidden"></span>
           </div>
-          <button id="btn-goto-add-account" class="btn btn-sm btn-primary">
-            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            <span>短信登录 / 添加账号</span>
-          </button>
+          <div class="btn-group">
+            <div id="overview-account-filters" class="seg-group" role="tablist" aria-label="总览账号筛选">
+              <button type="button" class="seg-btn active" data-ov-filter="all">全部</button>
+              <button type="button" class="seg-btn" data-ov-filter="attention">预警与失效</button>
+              <button type="button" class="seg-btn" data-ov-filter="healthy">正常</button>
+              <button type="button" class="seg-btn" data-ov-filter="paused">已暂停</button>
+            </div>
+            <button id="btn-goto-add-account" type="button" class="btn btn-sm btn-primary">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>短信登录 / 添加账号</span>
+            </button>
+          </div>
         </div>
         <div id="overview-accounts-grid" class="account-grid"></div>
 
@@ -268,7 +294,7 @@
               <h3>最近执行流水</h3>
               <p class="muted">真实解析逐账号结果，全员未授权强制标红不假绿</p>
             </div>
-            <button id="btn-goto-logs" class="btn btn-xs btn-ghost">打开日志终端</button>
+            <button id="btn-goto-logs" type="button" class="btn btn-xs btn-ghost">打开日志终端</button>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -299,15 +325,31 @@
               <p class="muted">凭据仅落盘于服务器受限目录（权限 0600），前端全程脱敏展示，绝不回传令牌明文。</p>
             </div>
             <div class="btn-group">
-              <button id="btn-open-sms-modal" class="btn btn-primary">
+              <button id="btn-open-sms-modal" type="button" class="btn btn-primary">
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
                 <span>短信验证码登录添加</span>
               </button>
-              <button id="btn-open-import-modal" class="btn btn-secondary">
+              <button id="btn-open-import-modal" type="button" class="btn btn-secondary">
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 <span>批量粘贴导入</span>
               </button>
             </div>
+          </div>
+
+          <div class="accounts-toolbar">
+            <div class="search-input-wrap accounts-search-wrap">
+              <svg class="ico search-leading-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input id="account-search-input" type="text" placeholder="搜索脱敏手机号、备注、签发域或状态..." autocomplete="off">
+              <button id="btn-clear-account-search" type="button" class="search-clear-btn hidden" title="清空搜索" aria-label="清空账号搜索">×</button>
+            </div>
+            <div id="account-status-filters" class="filter-pill-group" role="tablist" aria-label="按健康状态筛选账号">
+              <button type="button" class="filter-pill active" data-acc-filter="all">全部 <span class="pill-cnt" data-cnt-for="all">0</span></button>
+              <button type="button" class="filter-pill" data-acc-filter="healthy">正常 <span class="pill-cnt" data-cnt-for="healthy">0</span></button>
+              <button type="button" class="filter-pill pill-warn" data-acc-filter="expiring">即将到期 <span class="pill-cnt" data-cnt-for="expiring">0</span></button>
+              <button type="button" class="filter-pill pill-danger" data-acc-filter="expired">凭据失效 <span class="pill-cnt" data-cnt-for="expired">0</span></button>
+              <button type="button" class="filter-pill" data-acc-filter="paused">已暂停 <span class="pill-cnt" data-cnt-for="paused">0</span></button>
+            </div>
+            <span id="accounts-filter-summary" class="filter-summary muted"></span>
           </div>
         </div>
         <div id="accounts-manage-list" class="stack-md"></div>
@@ -329,16 +371,19 @@
           </div>
           <div id="schedule-timeline-preview" class="day-timeline"></div>
           <div id="schedule-rows" class="stack-sm"></div>
-          <div class="btn-group">
-            <button id="btn-add-schedule" type="button" class="btn btn-secondary">
-              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              <span>新增定时节点</span>
-            </button>
-            <button id="btn-save-scheduler" type="button" class="btn btn-primary">保存定时计划</button>
+          <div class="schedule-actions-bar">
+            <div class="btn-group">
+              <button id="btn-add-schedule" type="button" class="btn btn-secondary">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span>新增定时节点</span>
+              </button>
+              <button id="btn-save-scheduler" type="button" class="btn btn-primary">保存定时计划</button>
+            </div>
+            <span id="schedule-count-chip" class="micro-pill">0 / 24 节点</span>
           </div>
         </div>
 
-        <form id="task-options-form" class="card stack-md">
+        <form id="task-options-form" class="card stack-md" novalidate>
           <div class="card-header">
             <div>
               <h3>签到任务运行策略</h3>
@@ -356,23 +401,23 @@
             </label>
             <label class="field">
               <span>小程序对话间隔（秒，5–180）</span>
-              <input id="opt-mp-gap" type="number" min="5" max="180" value="45">
+              <input id="opt-mp-gap" type="number" min="5" max="180" value="45" required>
             </label>
             <label class="field">
               <span>写动作间隔（秒，1.0–10.0）</span>
-              <input id="opt-action-gap" type="number" min="1" max="10" step="0.5" value="1.5">
+              <input id="opt-action-gap" type="number" min="1" max="10" step="0.5" value="1.5" required>
             </label>
             <label class="field">
               <span>单次最多消耗补签卡（0 表示不限）</span>
-              <input id="opt-makeup-max" type="number" min="0" max="31" value="0">
+              <input id="opt-makeup-max" type="number" min="0" max="31" value="0" required>
             </label>
             <label class="field">
               <span>单次任务超时上限（分钟，5–180）</span>
-              <input id="opt-timeout" type="number" min="5" max="180" value="45">
+              <input id="opt-timeout" type="number" min="5" max="180" value="45" required>
             </label>
             <label class="field">
               <span>历史运行日志保留条数（10–1000）</span>
-              <input id="opt-keep-runs" type="number" min="10" max="1000" value="120">
+              <input id="opt-keep-runs" type="number" min="10" max="1000" value="120" required>
             </label>
           </div>
           <div class="switch-card-grid">
@@ -408,7 +453,7 @@
             </label>
           </div>
           <div>
-            <button type="submit" class="btn btn-primary">保存任务策略</button>
+            <button id="btn-save-task-options" type="submit" class="btn btn-primary">保存任务策略</button>
           </div>
         </form>
       </section>
@@ -419,7 +464,7 @@
           <div class="card logs-list-card">
             <div class="card-header">
               <h3>执行历史</h3>
-              <button id="btn-reload-runs" class="btn btn-xs btn-ghost">刷新</button>
+              <button id="btn-reload-runs" type="button" class="btn btn-xs btn-ghost">刷新</button>
             </div>
             <div id="runs-sidebar-list" class="runs-list"></div>
           </div>
@@ -428,24 +473,32 @@
             <div class="terminal-topbar">
               <div class="terminal-title-group">
                 <div class="terminal-lights" aria-hidden="true"><span></span><span></span><span></span></div>
-                <div>
+                <div class="terminal-title-text">
                   <h3 id="log-viewer-title">请选择一条执行记录</h3>
                   <p id="log-viewer-meta" class="muted">点击左侧记录查看语法高亮后的完整脱敏日志</p>
                 </div>
               </div>
-              <div class="btn-group">
-                <button id="btn-log-stop" class="btn btn-xs btn-danger hidden">中止任务</button>
-                <button id="btn-copy-log" class="btn btn-xs btn-secondary">复制全文</button>
+              <div class="btn-group terminal-head-actions">
+                <button id="btn-log-follow" type="button" class="btn btn-xs btn-ghost hidden">回到底部</button>
+                <button id="btn-log-stop" type="button" class="btn btn-xs btn-danger hidden">中止任务</button>
+                <button id="btn-copy-log" type="button" class="btn btn-xs btn-secondary">复制全文</button>
               </div>
             </div>
 
             <div class="terminal-toolbar">
-              <div class="seg-group" id="log-filter-pills">
+              <div class="seg-group" id="log-filter-pills" role="tablist" aria-label="日志级别过滤">
                 <button type="button" class="seg-btn active" data-log-filter="all">全部日志</button>
                 <button type="button" class="seg-btn" data-log-filter="err">仅告警与失败</button>
                 <button type="button" class="seg-btn" data-log-filter="summary">仅积分与汇总</button>
               </div>
-              <input id="log-search-input" class="log-search" type="text" placeholder="按关键字过滤日志行...">
+              <div class="terminal-search-group">
+                <span id="log-match-count" class="log-match-meta muted"></span>
+                <div class="search-input-wrap log-search-wrap">
+                  <svg class="ico search-leading-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                  <input id="log-search-input" class="log-search" type="text" placeholder="关键字过滤并高亮..." autocomplete="off">
+                  <button id="btn-clear-log-search" type="button" class="search-clear-btn hidden" title="清空日志搜索" aria-label="清空日志搜索">×</button>
+                </div>
+              </div>
             </div>
 
             <div id="log-viewer-console" class="log-console" role="log" aria-live="polite">
@@ -457,7 +510,7 @@
 
       <!-- 面板 5：推送与系统 -->
       <section id="tab-system" class="tab-panel hidden">
-        <form id="notify-form" class="card stack-md">
+        <form id="notify-form" class="card stack-md" novalidate>
           <div class="card-header">
             <div>
               <h3>多渠道故障与签到推送</h3>
@@ -487,9 +540,9 @@
             </div>
           </div>
           <div id="notify-fields-grid" class="form-grid-2"></div>
-          <div id="notify-test-result" class="alert hidden"></div>
+          <div id="notify-test-result" class="alert hidden" role="status"></div>
           <div>
-            <button type="submit" class="btn btn-primary">保存推送配置</button>
+            <button id="btn-save-notify" type="submit" class="btn btn-primary">保存推送配置</button>
           </div>
         </form>
 
@@ -501,7 +554,7 @@
             </div>
           </div>
           <div id="engine-info-box" class="engine-meta-grid"></div>
-          <div id="engine-update-msg" class="alert hidden"></div>
+          <div id="engine-update-msg" class="alert hidden" role="status"></div>
           <div class="btn-group">
             <button id="btn-check-engine" type="button" class="btn btn-secondary">检查上游更新</button>
             <button id="btn-update-engine" type="button" class="btn btn-primary">安全更新到上游最新版</button>
@@ -516,7 +569,7 @@
             </div>
             <button id="btn-logout-all" type="button" class="btn btn-danger">注销全部会话</button>
           </div>
-          <form id="password-form" class="form-grid-3">
+          <form id="password-form" class="form-grid-3" novalidate>
             <label class="field">
               <span>当前密码</span>
               <input id="pwd-old" type="password" autocomplete="current-password" required>
@@ -530,7 +583,7 @@
               <input id="pwd-confirm" type="password" autocomplete="new-password" minlength="8" required>
             </label>
             <div class="form-span-full">
-              <button type="submit" class="btn btn-primary">更新管理员密码</button>
+              <button id="btn-save-password" type="submit" class="btn btn-primary">更新管理员密码</button>
             </div>
           </form>
         </div>
@@ -548,17 +601,17 @@
         </div>
         <button type="button" class="btn-close" data-close-modal="modal-sms" aria-label="关闭">×</button>
       </div>
-      <form id="sms-login-form" class="stack-md">
+      <form id="sms-login-form" class="stack-md" novalidate>
         <label class="field">
           <span>国内版手机号</span>
           <div class="inline-input">
-            <input id="sms-phone" type="tel" placeholder="例如：13800138000" required>
+            <input id="sms-phone" type="tel" inputmode="numeric" maxlength="16" placeholder="例如：13800138000" required>
             <button id="btn-send-sms" type="button" class="btn btn-secondary">发送验证码</button>
           </div>
         </label>
         <label class="field">
           <span>短信验证码</span>
-          <input id="sms-code" type="text" inputmode="numeric" placeholder="输入收到的数字验证码" required>
+          <input id="sms-code" type="text" inputmode="numeric" maxlength="12" placeholder="输入收到的数字验证码" required>
         </label>
         <label class="field">
           <span>账号备注（可选）</span>
@@ -569,7 +622,7 @@
           <span class="toggle-track"></span>
           <span class="toggle-label">登录成功后立即核验刷新令牌可用性（推荐）</span>
         </label>
-        <div id="sms-feedback" class="alert hidden"></div>
+        <div id="sms-feedback" class="alert hidden" role="alert"></div>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close-modal="modal-sms">取消</button>
           <button id="btn-sms-submit" type="submit" class="btn btn-primary">提交登录并入库</button>
@@ -588,7 +641,7 @@
         </div>
         <button type="button" class="btn-close" data-close-modal="modal-import" aria-label="关闭">×</button>
       </div>
-      <form id="import-form" class="stack-md">
+      <form id="import-form" class="stack-md" novalidate>
         <label class="field">
           <span>凭据文本（每行一条：手机号:访问令牌:刷新令牌 或 访问令牌:刷新令牌）</span>
           <textarea id="import-raw" rows="6" placeholder="每行粘贴一条凭据，空行与 # 注释行会自动忽略" required></textarea>
@@ -597,12 +650,61 @@
           <span>单账号备注（仅导入 1 条时生效，可选）</span>
           <input id="import-remark" type="text" maxlength="40" placeholder="例如：迁移主力账号">
         </label>
-        <div id="import-feedback" class="alert hidden"></div>
+        <div id="import-feedback" class="alert hidden" role="alert"></div>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close-modal="modal-import">取消</button>
-          <button type="submit" class="btn btn-primary">校验并导入</button>
+          <button id="btn-import-submit" type="submit" class="btn btn-primary">校验并导入</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 弹窗：修改账号备注（替代原生浏览器输入弹窗） -->
+  <div id="modal-remark" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-remark-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-remark-title">修改账号备注</h3>
+          <p id="remark-account-label" class="muted">设置便于辨识的中文标签，留空则清除备注</p>
+        </div>
+        <button type="button" class="btn-close" data-close-modal="modal-remark" aria-label="关闭">×</button>
+      </div>
+      <form id="remark-form" class="stack-md" novalidate>
+        <div class="field">
+          <div class="field-head-row">
+            <span>备注内容</span>
+            <span id="remark-char-count" class="char-counter">0 / 40</span>
+          </div>
+          <input id="remark-input" type="text" maxlength="40" placeholder="例如：主力号、测试小号（留空可清除）" autocomplete="off">
+        </div>
+        <div id="remark-feedback" class="alert hidden" role="alert"></div>
+        <div class="modal-footer">
+          <button id="btn-remark-clear" type="button" class="btn btn-ghost">清空</button>
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-remark">取消</button>
+          <button id="btn-remark-submit" type="submit" class="btn btn-primary">保存备注</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗：统一操作确认框（替代原生浏览器确认弹窗） -->
+  <div id="modal-confirm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-confirm-title" aria-describedby="modal-confirm-desc">
+    <div class="modal-card modal-card-sm">
+      <div class="confirm-hero">
+        <span id="modal-confirm-icon" class="confirm-icon is-warn" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        </span>
+        <div class="confirm-copy">
+          <h3 id="modal-confirm-title">确认执行操作</h3>
+          <p id="modal-confirm-desc" class="muted"></p>
+        </div>
+        <button type="button" class="btn-close" data-close-modal="modal-confirm" aria-label="关闭">×</button>
+      </div>
+      <div id="modal-confirm-extra" class="confirm-note hidden"></div>
+      <div class="modal-footer">
+        <button id="btn-confirm-cancel" type="button" class="btn btn-ghost" data-close-modal="modal-confirm">取消</button>
+        <button id="btn-confirm-ok" type="button" class="btn btn-danger">确认执行</button>
+      </div>
     </div>
   </div>
 
