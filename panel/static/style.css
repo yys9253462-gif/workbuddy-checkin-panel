@@ -344,6 +344,8 @@ h1, h2, h3, p {
   position: relative;
   z-index: 1;
   display: flex;
+  width: 100%;
+  max-width: 100%;
   min-height: 100vh;
 }
 
@@ -540,6 +542,7 @@ h1, h2, h3, p {
 /* ---------------- 主内容区 ---------------- */
 .main-content {
   flex: 1;
+  width: 100%;
   min-width: 0;
   max-width: 1380px;
   margin: 0 auto;
@@ -585,6 +588,9 @@ h1, h2, h3, p {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   animation: fadeSlide 0.24s var(--ease-quint) both;
 }
 
@@ -600,6 +606,9 @@ h1, h2, h3, p {
   justify-content: space-between;
   gap: 14px;
   flex-wrap: wrap;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   padding: 13px 16px;
   border-radius: var(--r-md);
   border: 1px solid var(--amber-border);
@@ -658,6 +667,9 @@ h1, h2, h3, p {
 
 /* ---------------- 卡片与指标网格 ---------------- */
 .card {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   background: var(--surface-1);
   border: 1px solid var(--hairline);
   border-radius: var(--r-md);
@@ -769,6 +781,9 @@ h1, h2, h3, p {
   display: grid;
   grid-template-columns: 1.1fr 1fr;
   gap: 14px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .command-card {
@@ -776,6 +791,7 @@ h1, h2, h3, p {
   flex-direction: column;
   justify-content: space-between;
   gap: 16px;
+  min-width: 0;
 }
 
 .command-head h3, .timeline-head h3 {
@@ -800,6 +816,7 @@ h1, h2, h3, p {
   flex-direction: column;
   justify-content: space-between;
   gap: 14px;
+  min-width: 0;
 }
 
 .timeline-head {
@@ -1186,14 +1203,11 @@ h1, h2, h3, p {
 
 .search-leading-ico {
   position: absolute;
-  left: 10px;
+  left: 11px;
+  width: 14px;
+  height: 14px;
   color: var(--text-muted);
   pointer-events: none;
-}
-
-.search-input-wrap input {
-  padding-left: 32px;
-  padding-right: 30px;
 }
 
 .search-clear-btn {
@@ -1436,9 +1450,14 @@ h1, h2, h3, p {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
   gap: 14px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .account-card {
+  min-width: 0;
+  max-width: 100%;
   background: var(--surface-1);
   border: 1px solid var(--hairline);
   border-radius: var(--r-md);
@@ -1910,6 +1929,18 @@ textarea {
   transition: border-color 140ms ease-out, box-shadow 140ms ease-out;
 }
 
+/* 保证带前置搜索图标、清空按钮与密码切换眼的输入框不被通用 padding 覆盖压字 */
+.pwd-input-wrap input[type="password"],
+.pwd-input-wrap input[type="text"] {
+  padding-right: 40px;
+}
+
+.search-input-wrap input[type="text"],
+.search-input-wrap input {
+  padding-left: 34px;
+  padding-right: 30px;
+}
+
 input:focus, select:focus, textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
@@ -2019,7 +2050,13 @@ textarea {
 }
 
 /* 表格 */
-.table-wrap { overflow-x: auto; }
+.table-wrap {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
 
 .data-table {
   width: 100%;
@@ -2072,9 +2109,12 @@ textarea {
 /* ---------------- 终端级日志查看器 ---------------- */
 .logs-layout {
   display: grid;
-  grid-template-columns: 320px 1fr;
+  grid-template-columns: 296px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .runs-list {
@@ -2125,8 +2165,8 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 14px 18px;
+  gap: 10px;
+  padding: 13px 16px;
   border-bottom: 1px solid var(--hairline);
   background: var(--surface-2);
   flex-wrap: wrap;
@@ -2135,9 +2175,9 @@ textarea {
 .terminal-title-group {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
-  flex: 1 1 240px;
+  flex: 1 1 260px;
 }
 
 .terminal-title-text {
@@ -2146,7 +2186,7 @@ textarea {
 }
 
 .terminal-topbar h3 {
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -2154,7 +2194,7 @@ textarea {
 }
 
 .terminal-topbar p {
-  font-size: 12px;
+  font-size: 11.5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2243,10 +2283,9 @@ textarea {
   width: 240px;
 }
 
-.log-search {
-  padding-top: 5px !important;
-  padding-bottom: 5px !important;
-  font-size: 12px !important;
+.search-input-wrap .log-search {
+  padding: 6px 30px 6px 34px;
+  font-size: 12px;
 }
 
 .log-console {
@@ -2555,24 +2594,67 @@ textarea {
 }
 
 @media (max-width: 920px) {
-  .app-shell { flex-direction: column; }
+  .app-shell {
+    flex-direction: column;
+    width: 100%;
+    max-width: 100%;
+  }
   .sidebar {
     position: static;
     height: auto;
     width: 100%;
+    max-width: 100%;
     border-right: none;
     border-bottom: 1px solid var(--hairline);
-    padding: 14px;
-    gap: 12px;
+    padding: 12px 14px;
+    gap: 10px;
+  }
+  .sidebar-top {
+    gap: 10px;
   }
   .clock-widget, .kbd { display: none; }
-  .nav-list { flex-direction: row; overflow-x: auto; gap: 4px; padding-bottom: 2px; }
-  .nav-item { width: auto; white-space: nowrap; flex-shrink: 0; }
+  .nav-list {
+    flex-direction: row;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 6px;
+  }
+  .nav-item {
+    width: auto;
+    white-space: nowrap;
+    flex-shrink: 0;
+    padding: 7px 10px;
+    font-size: 12.5px;
+    gap: 6px;
+  }
   .nav-item.active::before { display: none; }
-  .sidebar-footer { flex-direction: row; align-items: center; flex-wrap: wrap; }
-  .next-run-card { flex: 1 1 200px; }
-  .main-content { padding: 16px 16px 36px; }
-  .logs-layout { grid-template-columns: 1fr; }
+  .sidebar-footer {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    gap: 8px;
+  }
+  .next-run-card {
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+  }
+  .next-run-head {
+    margin-bottom: 0;
+    gap: 6px;
+    flex-direction: row-reverse;
+  }
+  .main-content {
+    width: 100%;
+    max-width: 100%;
+    margin: 0;
+    padding: 16px 14px 36px;
+  }
+  .logs-layout { grid-template-columns: minmax(0, 1fr); }
   .runs-list { max-height: 280px; }
   .policy-segment { grid-template-columns: 1fr; }
   .schedule-row {
@@ -2595,7 +2677,7 @@ textarea {
     overflow-x: clip;
   }
   .login-card { padding: 24px 20px 22px; }
-  .card { padding: 15px; }
+  .card { padding: 14px; }
   .topbar { gap: 10px; }
   .topbar-actions { width: 100%; justify-content: space-between; }
   .run-pill {
@@ -2604,10 +2686,30 @@ textarea {
     justify-content: space-between;
     padding: 8px 10px;
   }
+  .expiry-banner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .expiry-banner > .btn-group {
+    width: 100%;
+  }
+  .expiry-banner > .btn-group .btn {
+    flex: 1;
+  }
   .stat-grid { grid-template-columns: 1fr; }
   .command-btn-row { grid-template-columns: 1fr; }
+  .account-grid { grid-template-columns: minmax(0, 1fr); }
   .inline-input { flex-direction: column; }
-  .sidebar-footer { flex-direction: column; align-items: stretch; }
+  .sidebar-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .next-run-card {
+    flex: 0 0 auto;
+    width: 100%;
+  }
   .sidebar-footer-actions { width: 100%; }
   .section-header > .btn-group { width: 100%; }
   #overview-account-filters { width: 100%; justify-content: space-between; }

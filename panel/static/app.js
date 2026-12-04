@@ -568,11 +568,24 @@
     state.clockTimer = setInterval(tick, 1000);
   }
 
+  function shouldPauseBackgroundOverviewPoll() {
+    if (document.hidden) return true;
+    if ($("app-view").classList.contains("hidden")) return true;
+    // 打开任意弹窗时暂停后台刷新，防止干扰操作
+    if (state.activeModalId) return true;
+    // 在账号页勾选批量操作、执行批量请求或搜索输入时跳过静默刷新，避免重建列表打断交互
+    if (state.tab === "accounts") {
+      if (state.selectedAccountIds.size > 0 || state.batchBusy) return true;
+      const activeEl = document.activeElement;
+      if (activeEl === $("account-search-input") || activeEl === $("account-sort-select")) return true;
+    }
+    return false;
+  }
+
   function startOverviewPolling() {
     if (state.overviewTimer) clearInterval(state.overviewTimer);
     state.overviewTimer = setInterval(() => {
-      if (document.hidden) return;
-      if ($("app-view").classList.contains("hidden")) return;
+      if (shouldPauseBackgroundOverviewPoll()) return;
       if (state.tab === "overview" || state.tab === "accounts") {
         loadOverview(true).catch(() => {});
       }
@@ -1680,6 +1693,34 @@
     await pollSelectedRun(seq, true);
   }
 
+  function formatRunMetaCompact(run) {
+    const startRaw = String((run && run.started_at) || "").trim();
+    const endRaw = String((run && run.finished_at) || "").trim();
+    let spanText = startRaw || "-";
+    if (startRaw && endRaw) {
+      if (startRaw.length >= 19 && endRaw.length >= 19 && startRaw.slice(0, 10) === endRaw.slice(0, 10)) {
+        // 同日省略年份与重复日期，确保 1280px 桌面终端头完整显示不截断
+        spanText = startRaw.slice(5, 19) + "–" + endRaw.slice(11, 19);
+      } else if (startRaw.length >= 16 && endRaw.length >= 16) {
+        spanText = startRaw.slice(5, 16) + "–" + endRaw.slice(5, 16);
+      } else {
+        spanText = startRaw + "–" + endRaw;
+      }
+    } else if (startRaw.length >= 19) {
+      spanText = startRaw.slice(5, 19);
+    }
+    const compact =
+      spanText +
+      " · 耗时 " + formatDuration(run && run.duration_sec) +
+      " · 成功 " + ((run && run.ok_accounts) || 0) + "/" + ((run && run.total_accounts) || 0);
+    const full =
+      "开始：" + (startRaw || "-") +
+      " ｜ 结束：" + (endRaw || "-") +
+      " ｜ 耗时：" + formatDuration(run && run.duration_sec) +
+      " ｜ 成功：" + ((run && run.ok_accounts) || 0) + "/" + ((run && run.total_accounts) || 0);
+    return { compact, full };
+  }
+
   async function pollSelectedRun(expectedSeq, isInitialLoad) {
     if (!state.selectedRunId) return;
     if (state.livePolling && !isInitialLoad) return;
@@ -1713,8 +1754,11 @@
       if (isRunning) {
         $("log-viewer-title").textContent = "任务 #" + reqRunId + " · 实时输出中";
         const m = res.meta || {};
-        $("log-viewer-meta").textContent =
-          "模式：" + (MODE_LABEL[m.mode] || m.mode || "") + " ｜ 启动于：" + (m.started_at || "");
+        const startRaw = String(m.started_at || "");
+        const startShort = startRaw.length >= 19 ? startRaw.slice(5, 19) : startRaw;
+        const metaEl = $("log-viewer-meta");
+        metaEl.textContent = (MODE_LABEL[m.mode] || m.mode || "运行") + " · " + (startShort || "刚刚") + " 启动";
+        metaEl.title = "模式：" + (MODE_LABEL[m.mode] || m.mode || "") + " ｜ 启动于：" + (startRaw || "-");
         $("btn-log-stop").classList.remove("hidden");
         $("btn-delete-run").classList.add("hidden");
         if (!state.liveTimer && state.tab === "logs") {
@@ -1730,11 +1774,10 @@
         const run = res.run || {};
         const sm = STATUS_META[run.status] || [run.status || "已结束", "badge-muted"];
         $("log-viewer-title").textContent = "任务 #" + reqRunId + " · " + sm[0];
-        $("log-viewer-meta").textContent =
-          "开始：" + (run.started_at || "-") +
-          " ｜ 结束：" + (run.finished_at || "-") +
-          " ｜ 耗时：" + formatDuration(run.duration_sec) +
-          " ｜ 成功：" + (run.ok_accounts || 0) + "/" + (run.total_accounts || 0);
+        const metaInfo = formatRunMetaCompact(run);
+        const metaEl = $("log-viewer-meta");
+        metaEl.textContent = metaInfo.compact;
+        metaEl.title = metaInfo.full;
         updateLogFollowButton();
 
         // 仅在“运行中 → 刚结束”跃迁时刷新总览与历史列表，看历史记录不重复刷接口
@@ -2191,11 +2234,13 @@
       }
     });
 
-    // 页面切回前台时立即同步数据与时间轴指针
+    // 页面切回前台时立即同步数据与时间轴指针（尊重弹窗与账号页操作守卫）
     document.addEventListener("visibilitychange", () => {
       if (document.hidden || $("app-view").classList.contains("hidden")) return;
       if (state.tab === "overview" || state.tab === "accounts") {
-        loadOverview(true).catch(() => {});
+        if (!shouldPauseBackgroundOverviewPoll()) {
+          loadOverview(true).catch(() => {});
+        }
       } else if (state.tab === "logs" && state.selectedRunId && state.selectedRunWasRunning) {
         pollSelectedRun(state.liveReqSeq, false).catch(() => {});
       }
