@@ -266,6 +266,25 @@
           </div>
         </div>
 
+        <!-- 近 7 天签到执行趋势 -->
+        <div id="overview-trend-card" class="card trend-card">
+          <div class="trend-head">
+            <div>
+              <h3>近 7 天签到执行趋势</h3>
+              <p id="trend-hover-detail" class="muted">按北京时间统计每日执行结果，悬停或点击柱条查看当日明细</p>
+            </div>
+            <div class="trend-meta-right">
+              <span id="trend-summary-chip" class="micro-pill">7 日暂无记录</span>
+              <div class="trend-legend" aria-label="趋势图例">
+                <span class="legend-item"><i class="legend-dot dot-ok"></i>成功</span>
+                <span class="legend-item"><i class="legend-dot dot-warn"></i>部分</span>
+                <span class="legend-item"><i class="legend-dot dot-danger"></i>失败</span>
+              </div>
+            </div>
+          </div>
+          <div id="overview-trend-chart" class="trend-chart" role="img" aria-label="近 7 天签到执行趋势柱状图"></div>
+        </div>
+
         <!-- 账号资产网格 -->
         <div class="section-header">
           <div class="section-title-group">
@@ -349,7 +368,28 @@
               <button type="button" class="filter-pill pill-danger" data-acc-filter="expired">凭据失效 <span class="pill-cnt" data-cnt-for="expired">0</span></button>
               <button type="button" class="filter-pill" data-acc-filter="paused">已暂停 <span class="pill-cnt" data-cnt-for="paused">0</span></button>
             </div>
+            <div class="accounts-sort-wrap">
+              <label for="account-sort-select" class="sr-only">账号排序方式</label>
+              <select id="account-sort-select" class="sort-select" aria-label="账号排序方式">
+                <option value="priority">排序：异常与到期优先</option>
+                <option value="credits_desc">排序：剩余积分降序</option>
+                <option value="expiry_asc">排序：令牌到期升序</option>
+              </select>
+            </div>
             <span id="accounts-filter-summary" class="filter-summary muted"></span>
+          </div>
+
+          <div id="accounts-batch-bar" class="batch-bar hidden">
+            <label class="batch-check-label">
+              <input id="acc-select-all" type="checkbox">
+              <span>全选当前列表</span>
+            </label>
+            <span id="acc-selected-count" class="batch-count muted">已选 0 个账号</span>
+            <div class="btn-group batch-actions">
+              <button id="btn-batch-enable" type="button" class="btn btn-xs btn-secondary" disabled>批量启用</button>
+              <button id="btn-batch-pause" type="button" class="btn btn-xs btn-ghost" disabled>批量暂停</button>
+              <button id="btn-batch-clear" type="button" class="btn btn-xs btn-ghost hidden">取消选择</button>
+            </div>
           </div>
         </div>
         <div id="accounts-manage-list" class="stack-md"></div>
@@ -377,6 +417,7 @@
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                 <span>新增定时节点</span>
               </button>
+              <button id="btn-reset-recommended-schedules" type="button" class="btn btn-ghost">恢复推荐三档</button>
               <button id="btn-save-scheduler" type="button" class="btn btn-primary">保存定时计划</button>
             </div>
             <span id="schedule-count-chip" class="micro-pill">0 / 24 节点</span>
@@ -420,6 +461,13 @@
               <input id="opt-keep-runs" type="number" min="10" max="1000" value="120" required>
             </label>
           </div>
+          <details class="task-cheat-sheet">
+            <summary>
+              <span>常用子任务别名速查（点击可快速填入白名单或黑名单）</span>
+              <span class="cheat-summary-hint muted">逗号分隔 · 大小写不敏感</span>
+            </summary>
+            <div id="task-alias-grid" class="task-alias-grid"></div>
+          </details>
           <div class="switch-card-grid">
             <label class="toggle-card">
               <div class="toggle-card-copy">
@@ -464,7 +512,10 @@
           <div class="card logs-list-card">
             <div class="card-header">
               <h3>执行历史</h3>
-              <button id="btn-reload-runs" type="button" class="btn btn-xs btn-ghost">刷新</button>
+              <div class="btn-group">
+                <button id="btn-clear-runs" type="button" class="btn btn-xs btn-ghost">清空历史</button>
+                <button id="btn-reload-runs" type="button" class="btn btn-xs btn-ghost">刷新</button>
+              </div>
             </div>
             <div id="runs-sidebar-list" class="runs-list"></div>
           </div>
@@ -481,6 +532,8 @@
               <div class="btn-group terminal-head-actions">
                 <button id="btn-log-follow" type="button" class="btn btn-xs btn-ghost hidden">回到底部</button>
                 <button id="btn-log-stop" type="button" class="btn btn-xs btn-danger hidden">中止任务</button>
+                <button id="btn-export-log" type="button" class="btn btn-xs btn-ghost">导出日志</button>
+                <button id="btn-delete-run" type="button" class="btn btn-xs btn-danger hidden">删除记录</button>
                 <button id="btn-copy-log" type="button" class="btn btn-xs btn-secondary">复制全文</button>
               </div>
             </div>
@@ -593,7 +646,7 @@
 
   <!-- 弹窗：短信验证码登录 -->
   <div id="modal-sms" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-sms-title">
-    <div class="modal-card">
+    <div class="modal-card" tabindex="-1">
       <div class="modal-header">
         <div>
           <h3 id="modal-sms-title">短信验证码登录（国内版）</h3>
@@ -605,7 +658,7 @@
         <label class="field">
           <span>国内版手机号</span>
           <div class="inline-input">
-            <input id="sms-phone" type="tel" inputmode="numeric" maxlength="16" placeholder="例如：13800138000" required>
+            <input id="sms-phone" type="tel" inputmode="tel" maxlength="24" placeholder="例如：13800138000（支持 +86）" required>
             <button id="btn-send-sms" type="button" class="btn btn-secondary">发送验证码</button>
           </div>
         </label>
@@ -633,7 +686,7 @@
 
   <!-- 弹窗：批量导入凭据 -->
   <div id="modal-import" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-import-title">
-    <div class="modal-card">
+    <div class="modal-card" tabindex="-1">
       <div class="modal-header">
         <div>
           <h3 id="modal-import-title">批量手动导入凭据</h3>
@@ -661,7 +714,7 @@
 
   <!-- 弹窗：修改账号备注（替代原生浏览器输入弹窗） -->
   <div id="modal-remark" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-remark-title">
-    <div class="modal-card modal-card-sm">
+    <div class="modal-card modal-card-sm" tabindex="-1">
       <div class="modal-header">
         <div>
           <h3 id="modal-remark-title">修改账号备注</h3>
@@ -689,7 +742,7 @@
 
   <!-- 弹窗：统一操作确认框（替代原生浏览器确认弹窗） -->
   <div id="modal-confirm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-confirm-title" aria-describedby="modal-confirm-desc">
-    <div class="modal-card modal-card-sm">
+    <div class="modal-card modal-card-sm" tabindex="-1">
       <div class="confirm-hero">
         <span id="modal-confirm-icon" class="confirm-icon is-warn" aria-hidden="true">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>

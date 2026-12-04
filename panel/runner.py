@@ -19,7 +19,7 @@ from pathlib import Path
 
 import requests
 
-from .storage import PanelStore, _atomic_write_json, mask_phone, now_str
+from .storage import PanelStore, _atomic_write_json, _replace_with_retry, mask_phone, now_str
 
 # 脱敏正则：彻底遮蔽任何可能出现在日志里的令牌与通知密钥原文
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")
@@ -33,8 +33,9 @@ URL_SECRET_PARAM_RE = re.compile(r"((?:access_token|key|sign|token)=)[^&\s'\"<>]
 SERVERCHAN_KEY_RE = re.compile(r"\b(?:SCT[A-Za-z0-9]{12,}|sctp\d+t[A-Za-z0-9]{8,})\b")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
-# 上游仓库名安全格式校验
+# 上游仓库名与提交指纹安全格式校验
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 # 引擎版本号提取正则
 ENGINE_VERSION_RE = re.compile(r"全能签到脚本\s+(v[0-9]+\.[0-9]+(?:\.[0-9]+)?)")
@@ -91,6 +92,36 @@ def _safe_json_dict(resp: requests.Response) -> dict:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _describe_github_http_error(resp: requests.Response) -> str:
+    """将 GitHub 接口异常响应翻译为清晰的简体中文说明（精确识别 403 限流）。"""
+    status = int(getattr(resp, "status_code", 0) or 0)
+    data = _safe_json_dict(resp)
+    msg = str(data.get("message") or "")
+    low = msg.lower()
+    remaining = str(resp.headers.get("X-RateLimit-Remaining") or "").strip()
+    if status == 403 and (remaining == "0" or "rate limit" in low):
+        reset_raw = str(resp.headers.get("X-RateLimit-Reset") or "").strip()
+        wait_tip = ""
+        if reset_raw.isdigit():
+            wait_min = max(1, int((int(reset_raw) - time.time() + 59) // 60))
+            wait_tip = f"，约 {wait_min} 分钟后恢复"
+        return f"上游仓库访问频率受限（HTTP 403 限流{wait_tip}），请稍后再试"
+    if status == 404:
+        return "上游仓库或目标文件不存在（HTTP 404）"
+    if status >= 500:
+        return f"上游托管服务暂时异常（HTTP {status}），请稍后重试"
+    return f"上游接口返回异常（HTTP {status}：{msg[:80] or '未知错误'}）"
+
+
+def _describe_github_net_error(exc: Exception) -> str:
+    """将网络层异常翻译为简体中文提示。"""
+    if isinstance(exc, requests.Timeout):
+        return "连接上游仓库超时，请检查服务器网络后重试"
+    if isinstance(exc, requests.ConnectionError):
+        return "无法连接上游仓库，请检查服务器外网连通性"
+    return str(exc)[:120]
 
 
 def _terminate_process_tree(proc: subprocess.Popen, force: bool = False) -> None:
@@ -829,9 +860,95 @@ class RunManager:
         self._current_meta = None
         self._current_worker = None
         self._cancel_requested = False
+        self._cancel_kill_timer = None
         self._updating_engine = False
         self._live_lines = []
         self._live_base_offset = 0
+
+    def _cancel_force_kill_timer_locked(self) -> None:
+        """在持锁状态下取消已挂起的兜底强杀定时器。"""
+        if self._cancel_kill_timer is not None:
+            try:
+                self._cancel_kill_timer.cancel()
+            except Exception:
+                pass
+            self._cancel_kill_timer = None
+
+    def _schedule_force_kill_locked(self, proc: subprocess.Popen, delay: float = 3.0) -> None:
+        """在持锁状态下为指定子进程挂载兜底强杀定时器，防止软终止无响应。"""
+        self._cancel_force_kill_timer_locked()
+
+        def _force_kill_if_alive():
+            if proc.poll() is None:
+                _terminate_process_tree(proc, force=True)
+
+        killer = threading.Timer(delay, _force_kill_if_alive)
+        killer.daemon = True
+        self._cancel_kill_timer = killer
+        killer.start()
+
+    def get_active_run_id(self):
+        """返回当前活跃运行任务编号（无运行中任务则返回 None）。"""
+        with self._state_lock:
+            return self._current_run_id
+
+    def is_run_active(self, run_id: int) -> bool:
+        """判断指定任务编号是否正在运行中。"""
+        with self._state_lock:
+            return self._current_run_id == int(run_id)
+
+    def get_export_log(self, run_id: int):
+        """生成指定运行记录的可下载纯文本脱敏日志，返回 (文件名, 日志文本) 或 None。"""
+        rid = int(run_id)
+        mode_cn = {"full": "全流程签到", "query": "仅查询资产", "refresh": "刷新令牌", "sign_retry": "补签重试"}
+        trigger_cn = {"manual": "手动触发", "schedule": "定时触发"}
+        status_cn = {
+            "running": "运行中",
+            "success": "全部成功",
+            "partial": "部分失败",
+            "failed": "执行失败",
+            "cancelled": "已中止",
+        }
+        notify_cfg = self.store.load_config().get("notify") or {}
+        extra_secrets = [
+            str(v).strip()
+            for k, v in notify_cfg.items()
+            if k != "policy" and len(str(v or "").strip()) >= 8
+        ]
+        with self._state_lock:
+            if self._current_run_id == rid:
+                meta = dict(self._current_meta or {})
+                lines_copy = list(self._live_lines)
+                header = [
+                    "============================================================",
+                    f"WorkBuddy 自动签到面板 · 运行日志导出（任务 #{rid}）",
+                    f"状态：运行中 | 模式：{mode_cn.get(meta.get('mode', ''), meta.get('mode', ''))} | 来源：{trigger_cn.get(meta.get('trigger_type', ''), meta.get('trigger_type', ''))}",
+                    f"目标：{meta.get('target_masked', '全部启用账号')} | 开始时间：{meta.get('started_at', '')}",
+                    f"导出时间（北京时间）：{now_str()}",
+                    "============================================================",
+                    "",
+                ]
+                body = "\n".join(sanitize_log_line(line, extra_secrets=extra_secrets) for line in lines_copy)
+                return f"workbuddy-run-{rid}.log", "\n".join(header) + body + "\n"
+
+        detail = self.store.get_run_detail(rid)
+        if not detail:
+            return None
+        header = [
+            "============================================================",
+            f"WorkBuddy 自动签到面板 · 运行日志导出（任务 #{rid}）",
+            f"状态：{status_cn.get(detail.get('status', ''), detail.get('status', ''))} | 模式：{mode_cn.get(detail.get('mode', ''), detail.get('mode', ''))} | 来源：{trigger_cn.get(detail.get('trigger_type', ''), detail.get('trigger_type', ''))}",
+            f"目标：{detail.get('target_masked', '全部启用账号')} | 账号结果：{detail.get('ok_accounts', 0)}/{detail.get('total_accounts', 0)} 成功",
+            f"开始时间：{detail.get('started_at', '')} | 结束时间：{detail.get('finished_at', '')} | 耗时：{detail.get('duration_sec', 0)} 秒",
+            f"导出时间（北京时间）：{now_str()}",
+            "============================================================",
+            "",
+        ]
+        safe_lines = [
+            sanitize_log_line(line, extra_secrets=extra_secrets)
+            for line in str(detail.get("log_text") or "").splitlines()
+        ]
+        return f"workbuddy-run-{rid}.log", "\n".join(header) + "\n".join(safe_lines) + "\n"
 
     def _append_live_line_locked(self, line: str) -> None:
         """在持锁状态下追加一行实时日志，并在截断时推进基准偏移量避免前端丢行。"""
@@ -887,12 +1004,17 @@ class RunManager:
                     headers=gh_headers,
                     timeout=15,
                 )
-                r_commit.raise_for_status()
+                if r_commit.status_code != 200:
+                    return {"ok": False, "message": _describe_github_http_error(r_commit), "local": local}
                 commit_data = _safe_json_dict(r_commit)
-                latest_sha = str(commit_data.get("sha") or "")
-                raw_msg = str((commit_data.get("commit") or {}).get("message") or "")
+                latest_sha = str(commit_data.get("sha") or "").strip()
+                if not COMMIT_SHA_RE.match(latest_sha):
+                    return {"ok": False, "message": "上游返回了无效的提交摘要，已拒绝解析", "local": local}
+                commit_obj = commit_data.get("commit") if isinstance(commit_data.get("commit"), dict) else {}
+                raw_msg = str(commit_obj.get("message") or "")
                 latest_msg = (raw_msg.splitlines() or [""])[0]
-                latest_date = str(((commit_data.get("commit") or {}).get("author") or {}).get("date") or "")
+                author_obj = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+                latest_date = str(author_obj.get("date") or "")
 
                 latest_tag = ""
                 r_rel = sess.get(
@@ -916,7 +1038,7 @@ class RunManager:
                 },
             }
         except Exception as exc:
-            return {"ok": False, "message": f"检查上游更新失败：{str(exc)[:120]}", "local": local}
+            return {"ok": False, "message": f"检查上游更新失败：{_describe_github_net_error(exc)}", "local": local}
 
     def update_upstream_engine(self) -> dict:
         """安全拉取上游最新国内版签到脚本，经语法与特征双重校验后原子替换（全程互斥且失败完整回滚）。"""
@@ -944,8 +1066,11 @@ class RunManager:
                     headers=gh_headers,
                     timeout=15,
                 )
-                r_meta.raise_for_status()
-                commit_sha = str(_safe_json_dict(r_meta).get("sha") or "")
+                if r_meta.status_code != 200:
+                    return {"ok": False, "message": _describe_github_http_error(r_meta)}
+                commit_sha = str(_safe_json_dict(r_meta).get("sha") or "").strip()
+                if not COMMIT_SHA_RE.match(commit_sha):
+                    return {"ok": False, "message": "上游提交指纹异常，已拒绝更新"}
 
                 r_rel = sess.get(
                     f"https://api.github.com/repos/{repo}/releases/latest",
@@ -955,30 +1080,36 @@ class RunManager:
                 release_tag = str(_safe_json_dict(r_rel).get("tag_name") or "") if r_rel.status_code == 200 else ""
 
                 r_code = sess.get(
-                    f"https://api.github.com/repos/{repo}/contents/workbuddy_daily.py?ref=main",
+                    f"https://api.github.com/repos/{repo}/contents/workbuddy_daily.py?ref={commit_sha}",
                     headers={"Accept": "application/vnd.github.raw", "User-Agent": "workbuddy-checkin-panel"},
                     timeout=30,
                 )
-                r_code.raise_for_status()
+                if r_code.status_code != 200:
+                    return {"ok": False, "message": _describe_github_http_error(r_code)}
+                ctype = str(r_code.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype:
+                    return {"ok": False, "message": "上游返回了网页错误内容而非脚本源码，已拒绝替换"}
                 code_text = r_code.text.replace("\r\n", "\n").replace("\r", "\n")
 
             if len(code_text) < 20000 or "def auto_refresh" not in code_text or "def main(" not in code_text:
                 return {"ok": False, "message": "拉取到的脚本内容异常或缺少关键入口，已拒绝替换"}
 
             fd, tmp_path = tempfile.mkstemp(prefix=".engine-upd-", suffix=".py", dir=str(self.engine_dir))
+            pyc_fd, tmp_pyc = tempfile.mkstemp(prefix=".engine-pyc-", suffix=".pyc", dir=str(self.engine_dir))
+            os.close(pyc_fd)
             try:
                 with os.fdopen(fd, "wb") as fp:
                     fp.write(code_text.encode("utf-8"))
                     fp.flush()
                     os.fsync(fp.fileno())
-                # 语法编译门禁校验
-                py_compile.compile(tmp_path, doraise=True)
+                # 语法编译门禁校验（字节码输出至临时文件，避免污染 engine/__pycache__）
+                py_compile.compile(tmp_path, cfile=tmp_pyc, doraise=True)
                 with self._state_lock:
                     if self._current_run_id is not None:
                         raise RuntimeError("检测到有新任务正在执行，已中止引擎替换")
                     if had_original and target_file.exists():
                         backup_file.write_bytes(target_file.read_bytes())
-                    os.replace(tmp_path, str(target_file))
+                    _replace_with_retry(tmp_path, str(target_file))
                     replaced_target = True
                     try:
                         os.chmod(str(target_file), 0o644)
@@ -991,6 +1122,12 @@ class RunManager:
                 except OSError:
                     pass
                 raise
+            finally:
+                try:
+                    if os.path.exists(tmp_pyc):
+                        os.unlink(tmp_pyc)
+                except OSError:
+                    pass
 
             new_meta = {
                 "upstream_repo": repo,
@@ -1016,7 +1153,7 @@ class RunManager:
                     target_file.unlink()
                 except OSError:
                     pass
-            return {"ok": False, "message": f"更新上游引擎失败，已保留原版本：{str(exc)[:140]}"}
+            return {"ok": False, "message": f"更新上游引擎失败，已保留原版本：{_describe_github_net_error(exc)}"}
         finally:
             with self._state_lock:
                 self._updating_engine = False
@@ -1133,26 +1270,23 @@ class RunManager:
         return True, {"run_id": run_id, "message": f"任务 #{run_id} 已启动"}, 202
 
     def stop_current_run(self) -> tuple:
-        """优雅中止当前运行中的任务，若超时未退则自动强杀防卡死。"""
+        """优雅中止当前运行中的任务，若超时未退则自动强杀防卡死（重复调用幂等）。"""
         with self._state_lock:
             if self._current_run_id is None:
                 return False, {"message": "当前没有运行中的任务"}, 404
+            already_stopping = bool(self._cancel_requested)
             self._cancel_requested = True
             proc = self._current_proc
             run_id = self._current_run_id
-            self._append_live_line_locked(f"[{now_str()}] [面板提示] 收到人工中止指令，正在停止子进程...")
+            if not already_stopping:
+                self._append_live_line_locked(f"[{now_str()}] [面板提示] 收到人工中止指令，正在停止子进程...")
+            if proc is not None and proc.poll() is None and self._cancel_kill_timer is None:
+                self._schedule_force_kill_locked(proc, delay=3.0)
 
         if proc is not None and proc.poll() is None:
             _terminate_process_tree(proc, force=False)
-
-            def _force_kill_if_alive():
-                if proc.poll() is None:
-                    _terminate_process_tree(proc, force=True)
-
-            killer = threading.Timer(3.0, _force_kill_if_alive)
-            killer.daemon = True
-            killer.start()
-        return True, {"run_id": run_id, "message": f"已向任务 #{run_id} 发送中止信号"}, 200
+        msg = f"已向任务 #{run_id} 发送中止信号，正在等待进程退出" if already_stopping else f"已向任务 #{run_id} 发送中止信号"
+        return True, {"run_id": run_id, "message": msg}, 200
 
     def shutdown(self, timeout: float = 5.0) -> None:
         """服务关闭时终止活跃引擎子进程并等待收尾，杜绝孤儿进程。"""
@@ -1186,13 +1320,22 @@ class RunManager:
         else:
             if opts.get("no_desktop"):
                 cmd.append("--no-desktop")
+            if opts.get("activity_force_chat"):
+                cmd.append("--activity-force-chat")
             gap_val = float(opts.get("action_gap", 1.5))
             if gap_val >= 1.0:
                 cmd.extend(["--gap", str(gap_val)])
 
         env = os.environ.copy()
-        # 彻底清除外部可能遗留的旧环境变量令牌，保证令牌保险库为唯一真相源
-        for bad_key in ("WORKBUDDY_REFRESH_TOKEN", "WORKBUDDY_ACCESS_TOKEN"):
+        # 彻底清除外部可能遗留的旧环境变量令牌、任务别名与外置状态路径，保证面板状态目录为唯一真相源
+        for bad_key in (
+            "WORKBUDDY_REFRESH_TOKEN",
+            "WORKBUDDY_ACCESS_TOKEN",
+            "WORKBUDDY_ONLY_TASKS",
+            "WORKBUDDY_ACTIVITY_STATE",
+            "WORKBUDDY_BENEFIT_STATE",
+            "WORKBUDDY_SIGN_RETRY",
+        ):
             env.pop(bad_key, None)
 
         env["PYTHONUNBUFFERED"] = "1"
@@ -1212,7 +1355,11 @@ class RunManager:
             env.pop("WORKBUDDY_SKIP_TASKS", None)
 
         env["WORKBUDDY_MP_GAP"] = str(int(opts.get("mp_gap", 45)))
-        env["WORKBUDDY_MAKEUP_MAX_PER_RUN"] = str(int(opts.get("makeup_max_per_run", 0)))
+        makeup_max = int(opts.get("makeup_max_per_run", 0))
+        if makeup_max > 0:
+            env["WORKBUDDY_MAKEUP_MAX_PER_RUN"] = str(makeup_max)
+        else:
+            env.pop("WORKBUDDY_MAKEUP_MAX_PER_RUN", None)
         env["WORKBUDDY_ACTIVITY_CHAT_FALLBACK"] = "1" if opts.get("activity_chat_fallback", True) else "0"
         env["WORKBUDDY_ACTIVITY_FORCE_CHAT"] = "1" if opts.get("activity_force_chat", False) else "0"
 
@@ -1273,6 +1420,8 @@ class RunManager:
                     with self._state_lock:
                         self._current_proc = proc
                         cancel_now = bool(self._cancel_requested)
+                        if cancel_now:
+                            self._schedule_force_kill_locked(proc, delay=3.0)
                     if cancel_now:
                         _terminate_process_tree(proc, force=False)
 
@@ -1365,8 +1514,9 @@ class RunManager:
             except Exception:
                 pass
         finally:
-            # 无论中间出现何种异常，必须保证全局单实例状态复位，绝不永久锁死 409
+            # 无论中间出现何种异常，必须取消兜底定时器并保证全局单实例状态复位，绝不永久锁死 409
             with self._state_lock:
+                self._cancel_force_kill_timer_locked()
                 self._current_proc = None
                 self._current_run_id = None
                 self._current_meta = None

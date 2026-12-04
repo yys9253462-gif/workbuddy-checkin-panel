@@ -19,7 +19,7 @@ from .auth import AuthManager, verify_password
 from .login_client import login_with_sms, send_sms_code, verify_and_refresh_token
 from .runner import RunManager, send_direct_test_notification
 from .scheduler import ScheduleManager
-from .storage import PanelStore, parse_credential_lines
+from .storage import PanelStore, now_str, parse_credential_lines
 
 MAX_BODY_BYTES = 1024 * 512  # 单次请求体上限 512 KB
 REQUEST_SOCKET_TIMEOUT = 30.0  # 防止慢速连接长期占用工作线程
@@ -383,6 +383,7 @@ def make_handler(app: PanelApp):
                         "version": PANEL_VERSION,
                         "uptime_sec": app.uptime_seconds(),
                         "rss_mb": _read_process_rss_mb(),
+                        "disk_usage_kb": app.store.get_disk_usage_kb(),
                         "stats": {
                             "total_accounts": len(accounts),
                             "enabled_accounts": enabled_cnt,
@@ -395,8 +396,72 @@ def make_handler(app: PanelApp):
                         "active_run": app.runner.get_active_state(),
                         "scheduler": sch_info,
                         "recent_runs": runs,
+                        "daily_trend": app.store.get_daily_trend(days=7),
                         "engine": app.runner.get_engine_info(),
                         "notify_configured": pub_cfg["notify"]["configured_channels"],
+                    },
+                )
+                return
+
+            if path == "/api/diagnostics":
+                accounts = app.store.list_accounts_public()
+                pub_cfg = app.store.get_public_config()
+                sch_cfg = pub_cfg.get("scheduler") or {}
+                schedules = sch_cfg.get("schedules") or []
+                sch_next = app.scheduler.get_next_run_info()
+                trend = app.store.get_daily_trend(days=7)
+                t_success = sum(d["success"] for d in trend)
+                t_partial = sum(d["partial"] for d in trend)
+                t_failed = sum(d["failed"] for d in trend)
+                t_cancelled = sum(d["cancelled"] for d in trend)
+                t_total = sum(d["total"] for d in trend)
+                success_rate = round((t_success * 100.0) / t_total, 1) if t_total > 0 else 0.0
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "generated_at": now_str(),
+                        "service": {
+                            "name": "workbuddy-checkin-panel",
+                            "version": PANEL_VERSION,
+                            "uptime_sec": app.uptime_seconds(),
+                            "rss_mb": _read_process_rss_mb(),
+                            "python_version": sys.version.split()[0],
+                            "platform": sys.platform,
+                        },
+                        "storage": app.store.get_storage_diagnostics(),
+                        "engine": app.runner.get_engine_info(),
+                        "scheduler": {
+                            "enabled": bool(sch_cfg.get("enabled", True)),
+                            "schedule_count": len(schedules),
+                            "enabled_schedule_count": sum(1 for x in schedules if x.get("enabled", True)),
+                            "schedules": schedules,
+                            "next_run": sch_next.get("next_run"),
+                        },
+                        "accounts": {
+                            "total": len(accounts),
+                            "enabled": sum(1 for a in accounts if a["enabled"]),
+                            "health_distribution": {
+                                "healthy": sum(1 for a in accounts if a["health"] == "healthy"),
+                                "expiring": sum(1 for a in accounts if a["health"] == "expiring"),
+                                "expired": sum(1 for a in accounts if a["health"] == "expired"),
+                                "paused": sum(1 for a in accounts if a["health"] == "paused"),
+                            },
+                        },
+                        "runs_7d": {
+                            "total": t_total,
+                            "success": t_success,
+                            "partial": t_partial,
+                            "failed": t_failed,
+                            "cancelled": t_cancelled,
+                            "success_rate": success_rate,
+                            "daily_trend": trend,
+                        },
+                        "notify": {
+                            "policy": pub_cfg["notify"]["policy"],
+                            "configured_channels": pub_cfg["notify"]["configured_channels"],
+                        },
+                        "active_run": app.runner.get_active_state(),
                     },
                 )
                 return
@@ -444,6 +509,21 @@ def make_handler(app: PanelApp):
                         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "找不到该条运行记录"})
                         return
                     self._send_json(HTTPStatus.OK, {"ok": True, **data})
+                    return
+                if len(parts) == 2 and parts[1] == "export":
+                    exported = app.runner.get_export_log(run_id)
+                    if not exported:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "找不到该条运行记录"})
+                        return
+                    filename, text_body = exported
+                    self._send_bytes(
+                        HTTPStatus.OK,
+                        text_body.encode("utf-8"),
+                        "text/plain; charset=utf-8",
+                        extra_headers=[("Content-Disposition", f'attachment; filename="{filename}"')],
+                        no_store=True,
+                        with_csp=False,
+                    )
                     return
 
             if path == "/api/config":
@@ -632,6 +712,32 @@ def make_handler(app: PanelApp):
                 self._send_json(stop_code, {"ok": ok, **payload})
                 return
 
+            if path == "/api/runs/clear":
+                active_id = app.runner.get_active_run_id()
+                deleted, kept_running = app.store.clear_finished_runs(active_run_id=active_id)
+                if deleted == 0 and kept_running > 0:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "ok": False,
+                            "deleted": 0,
+                            "kept_running": kept_running,
+                            "message": "当前仅有运行中任务，严禁删除运行中记录",
+                        },
+                    )
+                    return
+                if kept_running > 0:
+                    msg = f"已清空 {deleted} 条已完成历史记录（已保护 {kept_running} 条运行中记录）"
+                elif deleted > 0:
+                    msg = f"已清空 {deleted} 条历史运行记录"
+                else:
+                    msg = "当前没有可清空的历史记录"
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "deleted": deleted, "kept_running": kept_running, "message": msg},
+                )
+                return
+
             if path == "/api/notify/test":
                 notify_cfg = app.store.load_config().get("notify") or {}
                 res = send_direct_test_notification(notify_cfg)
@@ -740,6 +846,33 @@ def make_handler(app: PanelApp):
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "账号不存在"})
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, "message": "账号已删除"})
+                return
+            if path.startswith("/api/runs/"):
+                tail = path[len("/api/runs/"):].strip("/")
+                if not tail or "/" in tail or not tail.isdigit():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "任务编号无效"})
+                    return
+                run_id = int(tail)
+                if app.runner.is_run_active(run_id):
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"ok": False, "message": "该任务正在运行中，严禁删除运行中记录"},
+                    )
+                    return
+                outcome = app.store.delete_run(run_id)
+                if outcome == "running":
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"ok": False, "message": "该任务正在运行中，严禁删除运行中记录"},
+                    )
+                    return
+                if outcome == "not_found":
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "找不到该条运行记录"})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "deleted": 1, "run_id": run_id, "message": f"运行记录 #{run_id} 已删除"},
+                )
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "message": "接口地址不存在"})
 

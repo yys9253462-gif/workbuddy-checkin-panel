@@ -5,6 +5,7 @@ import base64
 import contextlib
 import copy
 import datetime
+import errno
 import json
 import math
 import os
@@ -396,8 +397,29 @@ def parse_credential_lines(raw_text: str) -> tuple:
     return valid_items, errors
 
 
+def _is_transient_replace_error(exc: OSError) -> bool:
+    """判断文件替换异常是否为 Windows/类 Unix 短暂占用引起的瞬时错误。"""
+    if isinstance(exc, PermissionError):
+        return True
+    err_no = getattr(exc, "errno", None)
+    win_err = getattr(exc, "winerror", None)
+    return err_no in (errno.EACCES, errno.EBUSY, errno.ETXTBSY) or win_err in (5, 32, 33)
+
+
+def _replace_with_retry(src_path: str, dst_path: str, max_attempts: int = 6) -> None:
+    """以有限短退避重试原子替换文件，规避瞬时文件占用引发的写入失败。"""
+    for attempt in range(max_attempts):
+        try:
+            os.replace(src_path, dst_path)
+            return
+        except OSError as exc:
+            if attempt >= max_attempts - 1 or not _is_transient_replace_error(exc):
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
 def _atomic_write_json(path: Path, payload: dict, mode: int = 0o600) -> None:
-    """以原子替换方式写入敏感配置文件，避免中断写入半截文件。"""
+    """以原子替换方式写入敏感配置文件，避免中断写入半截文件或瞬时占用失败。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
@@ -410,14 +432,15 @@ def _atomic_write_json(path: Path, payload: dict, mode: int = 0o600) -> None:
             fp.write(raw)
             fp.flush()
             os.fsync(fp.fileno())
-        os.replace(tmp_name, str(path))
+        _replace_with_retry(tmp_name, str(path))
         try:
             os.chmod(str(path), mode)
         except OSError:
             pass
     except Exception:
         try:
-            os.unlink(tmp_name)
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
         except OSError:
             pass
         raise
@@ -446,6 +469,7 @@ class PanelStore:
         self.vault_path = self.data_dir / "accounts_vault.json"
         self.db_path = self.data_dir / "panel.db"
         self._lock = threading.RLock()
+        self._last_prune_monotonic = 0.0
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -456,6 +480,7 @@ class PanelStore:
             pass
 
         self._init_db()
+        self.prune_expired_records(force=True)
         if not self.config_path.exists():
             _atomic_write_json(self.config_path, copy.deepcopy(DEFAULT_CONFIG), 0o600)
         if not self.vault_path.exists():
@@ -1068,7 +1093,137 @@ class PanelStore:
             item["summary"] = {}
         return item
 
+    def delete_run(self, run_id: int) -> str:
+        """删除单条已完成的运行记录，返回 deleted / running / not_found。"""
+        rid = int(run_id)
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT status FROM runs WHERE id=?", (rid,)).fetchone()
+                if not row:
+                    return "not_found"
+                if str(row["status"]) == "running":
+                    return "running"
+                conn.execute("DELETE FROM runs WHERE id=? AND status!='running'", (rid,))
+            return "deleted"
+
+    def clear_finished_runs(self, active_run_id=None) -> tuple:
+        """清空全部已完成的运行历史，严格保留运行中记录，返回 (删除条数, 保留的运行中条数)。"""
+        with self._lock:
+            with self._connect() as conn:
+                if active_run_id is not None:
+                    cur = conn.execute(
+                        "DELETE FROM runs WHERE status!='running' AND id!=?",
+                        (int(active_run_id),),
+                    )
+                    kept_row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM runs WHERE status='running' OR id=?",
+                        (int(active_run_id),),
+                    ).fetchone()
+                else:
+                    cur = conn.execute("DELETE FROM runs WHERE status!='running'")
+                    kept_row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM runs WHERE status='running'"
+                    ).fetchone()
+                deleted = int(cur.rowcount or 0)
+                kept_running = int(kept_row["cnt"] if kept_row else 0)
+                if deleted > 0:
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    except sqlite3.Error:
+                        pass
+            return deleted, kept_running
+
+    def get_daily_trend(self, days: int = 7, now_dt: datetime.datetime = None) -> list:
+        """按北京时间统计近 N 天每日的成功/部分/失败/中止执行次数（按日期升序）。"""
+        span = max(1, min(int(days), 30))
+        base_dt = now_dt.astimezone(TZ_SHANGHAI) if (now_dt and now_dt.tzinfo) else (now_dt or now_shanghai())
+        today = base_dt.date()
+        date_list = [today - datetime.timedelta(days=offset) for offset in range(span - 1, -1, -1)]
+        start_str = date_list[0].strftime("%Y-%m-%d 00:00:00")
+        buckets = {
+            d.strftime("%Y-%m-%d"): {
+                "date": d.strftime("%Y-%m-%d"),
+                "label": d.strftime("%m-%d"),
+                "success": 0,
+                "partial": 0,
+                "failed": 0,
+                "cancelled": 0,
+                "total": 0,
+            }
+            for d in date_list
+        }
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT substr(started_at, 1, 10) AS day, status, COUNT(*) AS cnt
+                FROM runs
+                WHERE started_at >= ? AND status IN ('success', 'partial', 'failed', 'cancelled')
+                GROUP BY day, status
+                """,
+                (start_str,),
+            ).fetchall()
+        for row in rows:
+            day_key = str(row["day"] or "")
+            status = str(row["status"] or "")
+            cnt = int(row["cnt"] or 0)
+            bucket = buckets.get(day_key)
+            if bucket is not None and status in ("success", "partial", "failed", "cancelled"):
+                bucket[status] += cnt
+                bucket["total"] += cnt
+        return [buckets[d.strftime("%Y-%m-%d")] for d in date_list]
+
+    def get_disk_usage_kb(self) -> float:
+        """统计数据目录占用总大小（千字节，容忍遍历期间并发删除的临时文件）。"""
+        total_bytes = 0
+        try:
+            for root, _dirs, files in os.walk(str(self.data_dir)):
+                for name in files:
+                    try:
+                        total_bytes += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return round(total_bytes / 1024.0, 1)
+
+    def get_storage_diagnostics(self) -> dict:
+        """返回脱敏的数据库完整性、记录数与磁盘占用指标。"""
+        self.prune_expired_records(force=False)
+        now_ts = int(time.time())
+        integrity = "unknown"
+        total_runs = 0
+        active_sessions = 0
+        with self._connect() as conn:
+            try:
+                chk_row = conn.execute("PRAGMA quick_check(1)").fetchone()
+                integrity = str(chk_row[0]) if chk_row else "unknown"
+            except sqlite3.Error as exc:
+                integrity = f"error:{str(exc)[:60]}"
+            r_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM runs").fetchone()
+            total_runs = int(r_cnt["cnt"] if r_cnt else 0)
+            s_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM sessions WHERE expires_at > ?", (now_ts,)).fetchone()
+            active_sessions = int(s_cnt["cnt"] if s_cnt else 0)
+        return {
+            "disk_usage_kb": self.get_disk_usage_kb(),
+            "db_integrity": integrity,
+            "total_runs": total_runs,
+            "active_sessions": active_sessions,
+        }
+
     # ---------------- 会话与防爆破存储 ----------------
+
+    def prune_expired_records(self, force: bool = False) -> tuple:
+        """清理过期会话与超过 24 小时的历史登录尝试记录（支持节流避免高频写锁）。"""
+        now_mono = time.monotonic()
+        with self._lock:
+            if not force and (now_mono - self._last_prune_monotonic) < 600.0:
+                return 0, 0
+            now_ts = int(time.time())
+            with self._connect() as conn:
+                c1 = conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now_ts,))
+                c2 = conn.execute("DELETE FROM login_attempts WHERE attempted_at < ?", (now_ts - 86400,))
+            self._last_prune_monotonic = now_mono
+            return int(c1.rowcount or 0), int(c2.rowcount or 0)
 
     def create_session(self, token_hash: str, ttl_seconds: int, client_ip: str, user_agent: str) -> None:
         now_ts = int(time.time())
@@ -1090,7 +1245,13 @@ class PanelStore:
                 "SELECT expires_at FROM sessions WHERE token_hash=?",
                 (token_hash,),
             ).fetchone()
-        return bool(row and int(row["expires_at"]) > now_ts)
+        if not row:
+            return False
+        if int(row["expires_at"]) <= now_ts:
+            # 命中已过期会话时立即惰性清理，避免僵尸会话长期滞留
+            self.delete_session(token_hash)
+            return False
+        return True
 
     def delete_session(self, token_hash: str) -> None:
         with self._lock:
@@ -1114,6 +1275,7 @@ class PanelStore:
 
     def count_recent_failures(self, client_ip: str, window_seconds: int = 300) -> int:
         """统计时间窗口内自最近一次成功登录以来的连续失败次数。"""
+        self.prune_expired_records(force=False)
         cutoff = int(time.time()) - int(window_seconds)
         ip_key = client_ip[:64]
         with self._connect() as conn:

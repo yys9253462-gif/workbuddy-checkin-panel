@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.3.0"
 APP_REPO_DEFAULT="yys9253462-gif/workbuddy-checkin-panel"
 APP_REF_DEFAULT="main"
 DEFAULT_INSTALL_DIR="/opt/workbuddy-checkin-panel"
@@ -98,6 +98,7 @@ FORCE_MENU=0
 CLI_INSTALL_DIRECT=0
 
 DO_STATUS=0
+DO_DIAGNOSE=0
 DO_UPGRADE=0
 DO_UNINSTALL=0
 DO_RESET_PWD=0
@@ -176,6 +177,7 @@ on_signal() {
   exit 130
 }
 trap on_signal INT TERM
+trap cleanup_temp_stage EXIT
 
 need_root_msg() {
   local extra="${1:-}" cmd=""
@@ -237,7 +239,7 @@ suggest_arg() {
   local len=${#norm} max_d=2
   if [ "$len" -ge 8 ]; then max_d=5; elif [ "$len" -ge 5 ]; then max_d=4; fi
   local best="" best_d=999 cand
-  for cand in help yes dry-run menu status upgrade uninstall reset-password backup restore dir service-name port bind domain no-domain caddy-mode password repo ref source-dir skip-dns-check no-deps purge; do
+  for cand in help yes dry-run menu status diagnose upgrade uninstall reset-password backup restore dir service-name port bind domain no-domain caddy-mode password repo ref source-dir skip-dns-check no-deps purge; do
     local d
     d="$(_levdist "$norm" "$cand")"
     if [ "$d" -lt "$best_d" ]; then
@@ -264,6 +266,7 @@ WorkBuddy 自动签到管理面板 · 新手交互式一键搭建与运维脚本
 快捷运维命令：
   --menu                   强制打开交互式管理菜单
   --status                 查看运行状态、监听端口、访问地址与近期日志（只读）
+  --diagnose               生成脱敏排障体检报告（不含任何密码/令牌，方便复制求助）
   --upgrade                原地升级程序并做健康门禁校验（失败自动回滚）
   --backup [输出路径]      热备份账号令牌库、设置与数据库（默认存至 /root）
   --restore [备份包路径]   从备份包一键恢复账号与运行数据（失败自动回滚）
@@ -447,14 +450,47 @@ validate_password_len() {
 
 pick_python_bin() {
   if [ -n "$INSTALL_DIR" ] && [ -x "$INSTALL_DIR/.venv/bin/python" ]; then
-    printf '%s' "$INSTALL_DIR/.venv/bin/python"
-    return 0
+    if "$INSTALL_DIR/.venv/bin/python" -c 'import sys' >/dev/null 2>&1; then
+      printf '%s' "$INSTALL_DIR/.venv/bin/python"
+      return 0
+    fi
   fi
   if command -v python3 >/dev/null 2>&1; then
     command -v python3
     return 0
   fi
   return 1
+}
+
+verify_sqlite_integrity() {
+  local db_path="$1" py_bin check_out=""
+  [ -f "$db_path" ] || return 0
+  py_bin="$(pick_python_bin || true)"
+  if [ -z "$py_bin" ]; then
+    err "缺少可用 Python 环境，无法校验数据库完整性。"
+    return 1
+  fi
+  if ! check_out="$("$py_bin" - "$db_path" 2>&1 <<'PYEOF'
+import sqlite3
+import sys
+
+db_path = sys.argv[1]
+conn = sqlite3.connect(db_path, timeout=10)
+try:
+    rows = conn.execute("PRAGMA integrity_check").fetchall()
+finally:
+    conn.close()
+if not rows or len(rows) != 1 or str(rows[0][0]).strip().lower() != "ok":
+    detail = "; ".join(str(r[0]) for r in rows[:5]) if rows else "空结果"
+    print(f"数据库完整性异常：{detail}")
+    sys.exit(1)
+print("ok")
+PYEOF
+  )"; then
+    err "数据库完整性校验未通过（${db_path}）：${check_out:-未知异常}"
+    return 1
+  fi
+  return 0
 }
 
 # 安全白名单解析状态文件（绝不 source，免疫代码注入）
@@ -842,8 +878,19 @@ check_domain_dns_matches() {
   ok "域名解析核验通过：${dom} → ${pub_ip}"
 }
 
+ensure_trailing_newline() {
+  local f="$1"
+  [ -s "$f" ] || return 0
+  local last_hex
+  last_hex="$(tail -c 1 "$f" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ "$last_hex" != "0a" ]; then
+    printf '\n' >> "$f"
+  fi
+}
+
 strip_caddy_managed_block() {
   local cfg="$1" marker="$2" tmp
+  grep -q "# >>> ${marker} managed block" "$cfg" 2>/dev/null || return 0
   tmp="$(mktemp)"
   awk -v s="# >>> ${marker} managed block" -v e="# <<< ${marker} managed block <<<" '
     index($0, s) == 1 { skip = 1; next }
@@ -856,6 +903,23 @@ strip_caddy_managed_block() {
   ' "$cfg" > "$tmp"
   cat "$tmp" > "$cfg"
   rm -f "$tmp"
+}
+
+append_caddy_managed_block() {
+  local cfg="$1" dom="$2" port="$3" marker="$4"
+  strip_caddy_managed_block "$cfg" "$marker"
+  ensure_trailing_newline "$cfg"
+  if [ -s "$cfg" ]; then
+    printf '\n' >> "$cfg"
+  fi
+  cat >> "$cfg" <<EOF
+# >>> ${marker} managed block —— 由 install.sh 维护，请勿手改 ($(date '+%Y-%m-%d %H:%M:%S')) >>>
+${dom} {
+    encode gzip
+    reverse_proxy 127.0.0.1:${port}
+}
+# <<< ${marker} managed block <<<
+EOF
 }
 
 check_caddy_domain_conflict() {
@@ -917,16 +981,7 @@ apply_host_caddy_domain() {
   cp -p "$cfg" "$CADDY_BACKUP"
   CADDY_BACKED_UP=1
 
-  strip_caddy_managed_block "$cfg" "$marker"
-  cat >> "$cfg" <<EOF
-
-# >>> ${marker} managed block —— 由 install.sh 维护，请勿手改 ($(date '+%Y-%m-%d %H:%M:%S')) >>>
-${dom} {
-    encode gzip
-    reverse_proxy 127.0.0.1:${port}
-}
-# <<< ${marker} managed block <<<
-EOF
+  append_caddy_managed_block "$cfg" "$dom" "$port" "$marker"
 
   if ! caddy validate --config "$cfg" >/dev/null 2>&1; then
     cat "$CADDY_BACKUP" > "$cfg"
@@ -1174,13 +1229,33 @@ PYEOF
   ok "程序代码已同步并完成全量语法核验"
 }
 
+venv_is_healthy() {
+  local venv_dir="$1" sys_ver="" venv_ver=""
+  [ -x "$venv_dir/bin/python" ] || return 1
+  [ -x "$venv_dir/bin/pip" ] || return 1
+  "$venv_dir/bin/python" -c 'import sys, ssl, sqlite3; assert sys.version_info >= (3, 10)' >/dev/null 2>&1 || return 1
+  "$venv_dir/bin/pip" --version >/dev/null 2>&1 || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    sys_ver="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+    venv_ver="$("$venv_dir/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+    if [ -n "$sys_ver" ] && [ -n "$venv_ver" ] && [ "$sys_ver" != "$venv_ver" ]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
 setup_python_venv() {
   local venv_dir="$INSTALL_DIR/.venv"
   local req_file="$INSTALL_DIR/app/requirements.txt"
   local stamp_file="$venv_dir/.req.sha256"
   if [ "$DRY_RUN" = "1" ]; then
-    info "[预演] 将创建隔离运行环境 ${venv_dir} 并安装唯一依赖 requests"
+    info "[预演] 将检查或创建隔离运行环境 ${venv_dir} 并安装唯一依赖 requests"
     return 0
+  fi
+  if [ -d "$venv_dir" ] && ! venv_is_healthy "$venv_dir"; then
+    warn "检测到旧独立运行环境已损坏或与当前系统 Python 版本不匹配，正在自动重建（不影响账号数据）..."
+    rm -rf "$venv_dir"
   fi
   if [ ! -x "$venv_dir/bin/python" ]; then
     info "正在创建独立运行环境（仅安装 1 个轻量依赖，通常 5 秒内完成）..."
@@ -1553,12 +1628,256 @@ do_stop_service() {
   ok "服务 ${svc} 已停止（定时签到将同步暂停，随时可在菜单重新启动）"
 }
 
+do_diagnose() {
+  need_state
+  local svc="${SAVED_SERVICE_NAME:-$DEFAULT_SERVICE_NAME}"
+  local port="${SAVED_PORT:-$DEFAULT_PORT}"
+  local bind="${SAVED_BIND:-0.0.0.0}"
+  local dom="${SAVED_DOMAIN:-}"
+  local caddy_mode="${SAVED_CADDY_MODE:-auto}"
+  local py_bin
+  py_bin="$(pick_python_bin || true)"
+
+  local now_ts disk_avail data_size_h venv_state svc_active svc_enabled
+  now_ts="$(date '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null || echo '未知')"
+  disk_avail="$(df -Ph / 2>/dev/null | awk 'NR==2{print $4}' || true)"
+  data_size_h="$(du -sh "$INSTALL_DIR/data" 2>/dev/null | awk '{print $1}' || true)"
+
+  if [ -d "$INSTALL_DIR/.venv" ] && venv_is_healthy "$INSTALL_DIR/.venv"; then
+    venv_state="正常（$("$INSTALL_DIR/.venv/bin/python" --version 2>&1)）"
+  elif [ -d "$INSTALL_DIR/.venv" ]; then
+    venv_state="异常（建议运行 --upgrade 自动重建）"
+  else
+    venv_state="缺失（建议重跑安装脚本）"
+  fi
+
+  svc_active="$(systemctl is-active "$svc" 2>/dev/null || echo 'inactive')"
+  svc_enabled="$(systemctl is-enabled "$svc" 2>/dev/null || echo 'unknown')"
+
+  local eng_ver="未知" core_state="缺失（建议 --upgrade 修复）"
+  if [ -f "$INSTALL_DIR/app/panel/server.py" ] && [ -f "$INSTALL_DIR/app/engine/workbuddy_daily.py" ]; then
+    eng_ver="$(grep -m1 -oE 'v[0-9]+\.[0-9]+(\.[0-9]+)?' "$INSTALL_DIR/app/engine/workbuddy_daily.py" 2>/dev/null || echo '未知')"
+    core_state="完整（签到引擎 ${eng_ver}）"
+  fi
+
+  local conf_perm data_perm db_state="尚未生成"
+  conf_perm="$(stat -c '%a' "$INSTALL_DIR/install.conf" 2>/dev/null || echo '不可读')"
+  data_perm="$(stat -c '%a' "$INSTALL_DIR/data" 2>/dev/null || echo '不可读')"
+  if [ -f "$INSTALL_DIR/data/panel.db" ]; then
+    if [ -r "$INSTALL_DIR/data/panel.db" ] && [ -n "$py_bin" ]; then
+      if verify_sqlite_integrity "$INSTALL_DIR/data/panel.db" >/dev/null 2>&1; then
+        db_state="正常（integrity_check=ok）"
+      else
+        db_state="异常（建议检查日志或从备份恢复）"
+      fi
+    else
+      db_state="无读取权限（请使用管理员权限执行）"
+    fi
+  fi
+
+  local acc_count="无权限读取"
+  if [ -r "$INSTALL_DIR/data/accounts_vault.json" ] && [ -n "$py_bin" ]; then
+    acc_count="$("$py_bin" - "$INSTALL_DIR/data/accounts_vault.json" 2>/dev/null <<'PYEOF' || echo "解析异常"
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fp:
+        data = json.load(fp)
+    if isinstance(data, dict):
+        items = data.get("accounts")
+        print(f"{len(items) if isinstance(items, list) else len(data)} 个")
+    elif isinstance(data, list):
+        print(f"{len(data)} 个")
+    else:
+        print("0 个")
+except Exception:
+    print("解析异常")
+PYEOF
+    )"
+  elif [ ! -f "$INSTALL_DIR/data/accounts_vault.json" ]; then
+    acc_count="0 个（尚未添加账号）"
+  fi
+
+  local listen_state="未检测到监听"
+  if collect_used_ports | grep -qx "$port"; then
+    listen_state="正常监听（端口 ${port}）"
+  fi
+
+  local health health_state="无响应"
+  health="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null || true)"
+  if printf '%s' "$health" | grep -q '"ok": *true'; then
+    health_state="正常响应（HTTP 200）"
+  fi
+
+  local c_cfg caddy_state="未安装或无配置"
+  c_cfg="$(detect_host_caddy_file || true)"
+  if [ -n "$c_cfg" ]; then
+    if systemctl is-active --quiet caddy 2>/dev/null; then
+      caddy_state="已检测到本机 Caddy（服务运行中）"
+    else
+      caddy_state="已检测到本机 Caddy（服务未启动）"
+    fi
+  fi
+
+  local fw_state="未启用常见系统防火墙"
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    fw_state="ufw 运行中"
+  elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+    fw_state="firewalld 运行中"
+  fi
+  if [ -n "${SAVED_FW_PORT:-}" ]; then
+    fw_state="${fw_state}；本脚本已记录放行 TCP ${SAVED_FW_PORT}（${SAVED_FW_TOOL:-自动}）"
+  fi
+
+  printf '\n══════════════════════════════════════════════════════════\n'
+  printf '  WorkBuddy 自动签到管理面板 · 脱敏排障体检报告\n'
+  printf '  （已自动隐去密码、令牌、手机号、邮箱与通知密钥，可直接复制求助）\n'
+  printf '══════════════════════════════════════════════════════════\n'
+  printf '\n[1] 基础环境\n'
+  printf '  生成时间    ：%s\n' "$now_ts"
+  printf '  脚本版本    ：v%s（安装记录：v%s）\n' "$SCRIPT_VERSION" "${SAVED_SCRIPT_VERSION:-未知}"
+  printf '  操作系统    ：%s（内核 %s）\n' "$(get_os_pretty)" "$(uname -r 2>/dev/null || echo '未知')"
+  printf '  内存 / 磁盘 ：总内存 %s ｜ 根分区剩余 %s ｜ 数据目录占用 %s\n' "$(get_mem_summary)" "${disk_avail:-未知}" "${data_size_h:-未知}"
+  printf '  运行环境    ：%s\n' "$venv_state"
+
+  printf '\n[2] 安装与服务状态\n'
+  printf '  安装目录    ：%s\n' "$INSTALL_DIR"
+  printf '  系统服务    ：%s（状态：%s ｜ 开机自启：%s）\n' "$svc" "$svc_active" "$svc_enabled"
+  printf '  核心程序    ：%s\n' "$core_state"
+  printf '  权限与数据  ：data=%s ｜ install.conf=%s ｜ 数据库完整性：%s\n' "$data_perm" "$conf_perm" "$db_state"
+  printf '  已登记账号数：%s（仅统计数量，不展示任何明细）\n' "$acc_count"
+
+  printf '\n[3] 网络监听、反向代理与防火墙\n'
+  printf '  监听配置    ：%s:%s（实际检测：%s）\n' "$bind" "$port" "$listen_state"
+  printf '  本地健康探针：%s\n' "$health_state"
+  printf '  反向代理配置：模式=%s ｜ 绑定域名=%s ｜ %s\n' "$caddy_mode" "${dom:-未绑定}" "$caddy_state"
+  printf '  系统防火墙  ：%s\n' "$fw_state"
+
+  printf '\n[4] 最近 20 条脱敏错误与关键服务日志\n'
+  if ! command -v journalctl >/dev/null 2>&1; then
+    printf '  （当前系统缺少 journalctl，跳过服务日志采集）\n'
+  else
+    local raw_logs=""
+    raw_logs="$(journalctl -u "$svc" -n 80 --no-pager 2>/dev/null || true)"
+    if [ -z "$raw_logs" ]; then
+      printf '  （暂无可读取的后台服务日志，或当前用户权限不足）\n'
+    elif [ -n "$py_bin" ]; then
+      local py_sanitize=""
+      IFS= read -r -d '' py_sanitize <<'PYEOF' || true
+import json
+import re
+import sys
+
+cfg_path, vault_path = sys.argv[1], sys.argv[2]
+raw_lines = [ln.rstrip("\r\n") for ln in sys.stdin.read().splitlines() if ln.strip()]
+
+# 采集需重点屏蔽的本地真实密文/账号串（绝不输出原文，仅用于精确替换擦除）
+dynamic_secrets = set()
+try:
+    with open(cfg_path, "r", encoding="utf-8") as fp:
+        cfg = json.load(fp)
+    if isinstance(cfg, dict):
+        notify = cfg.get("notify") or {}
+        if isinstance(notify, dict):
+            for k, v in notify.items():
+                if k != "policy" and isinstance(v, str) and len(v.strip()) >= 6:
+                    dynamic_secrets.add(v.strip())
+except Exception:
+    pass
+
+try:
+    with open(vault_path, "r", encoding="utf-8") as fp:
+        vault = json.load(fp)
+    if isinstance(vault, dict):
+        if isinstance(vault.get("accounts"), list):
+            items = vault["accounts"]
+        else:
+            items = []
+            for k, v in vault.items():
+                if isinstance(k, str) and len(k.strip()) >= 6:
+                    dynamic_secrets.add(k.strip())
+                if isinstance(v, dict):
+                    items.append(v)
+    elif isinstance(vault, list):
+        items = vault
+    else:
+        items = []
+    for acc in items:
+        if not isinstance(acc, dict):
+            continue
+        for field in ("phone", "access_token", "refresh_token", "token", "email", "id"):
+            val = acc.get(field)
+            if isinstance(val, str) and len(val.strip()) >= 6:
+                dynamic_secrets.add(val.strip())
+except Exception:
+    pass
+
+err_pat = re.compile(r"(error|err|warn|fail|exception|traceback|critical|refused|denied|401|403|429|500|失败|异常|报错|失效|拒绝|超时)", re.I)
+picked = [ln for ln in raw_lines if err_pat.search(ln)]
+if not picked:
+    picked = raw_lines[-20:]
+else:
+    picked = picked[-20:]
+
+jwt_re = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}")
+kv_re = re.compile(
+    r"(?i)(\b(?:password|passwd|pwd|token|access_token|refresh_token|secret|sendkey|webhook|authorization|cookie|set-cookie|api_key|apikey|x-refresh-token|wb_panel_session)\b[\"']?\s*[:=]\s*[\"']?)([^\s\"'&,;}{]+)"
+)
+cn_pwd_re = re.compile(r"((?:初始登录密码|新管理员密码|随机管理员密码|管理员密码|INITIAL_PASSWORD)\s*[:：=]\s*)([^\s，,。；;）)]+)")
+email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+phone_re = re.compile(r"(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
+notify_url_re = re.compile(r"https?://[^\s\"']*(?:pushplus|bark|wxpusher|sctapi|qyapi|dingtalk|oapi)[^\s\"']*", re.I)
+ipv4_re = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
+
+
+def mask_ip(match):
+    ip = match.group(0)
+    if ip in ("127.0.0.1", "0.0.0.0"):
+        return ip
+    a, b = int(match.group(1)), int(match.group(2))
+    if a <= 255 and b <= 255:
+        return f"{a}.{b}.*.*"
+    return ip
+
+
+def sanitize(line):
+    out = line
+    for sec in sorted(dynamic_secrets, key=len, reverse=True):
+        if sec in out:
+            out = out.replace(sec, "[已脱敏]")
+    out = jwt_re.sub("[已脱敏令牌]", out)
+    out = cn_pwd_re.sub(r"\1[已脱敏密码]", out)
+    out = kv_re.sub(r"\1[已脱敏]", out)
+    out = notify_url_re.sub("[已脱敏通知地址]", out)
+    out = email_re.sub("[已脱敏邮箱]", out)
+    out = phone_re.sub("[已脱敏手机号]", out)
+    out = ipv4_re.sub(mask_ip, out)
+    return out
+
+
+for ln in picked:
+    print("  " + sanitize(ln))
+PYEOF
+      printf '%s\n' "$raw_logs" | "$py_bin" -c "$py_sanitize" "$INSTALL_DIR/data/config.json" "$INSTALL_DIR/data/accounts_vault.json"
+    else
+      printf '%s\n' "$raw_logs" | tail -n 20 | sed -E 's/eyJ[A-Za-z0-9._-]+/[已脱敏令牌]/g; s/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[已脱敏邮箱]/g; s/^/  /'
+    fi
+  fi
+  printf '\n══════════════════════════════════════════════════════════\n'
+}
+
 do_backup_data() {
   require_root "--backup"
   need_state
   local ts out_file py_bin
   ts="$(date '+%Y%m%d-%H%M%S')"
-  out_file="${BACKUP_OUT_VAL:-/root/wb-checkin-backup-${ts}.tar.gz}"
+  if [ -n "$BACKUP_OUT_VAL" ]; then
+    out_file="$BACKUP_OUT_VAL"
+  else
+    out_file="/root/wb-checkin-backup-${ts}.tar.gz"
+    if [ -e "$out_file" ]; then
+      out_file="/root/wb-checkin-backup-${ts}-$$.tar.gz"
+    fi
+  fi
   if [ ! -d "$INSTALL_DIR/data" ]; then
     err "数据目录 ${INSTALL_DIR}/data 不存在，无需备份。"
     return 1
@@ -1567,13 +1886,65 @@ do_backup_data() {
     err "备份输出路径不能是目录：${out_file}"
     return 1
   fi
+
+  # 严禁将备份输出放到安装目录或 data 目录内部，防止 tar 递归打包自身及卸载误删
+  py_bin="$(pick_python_bin || true)"
+  if [ -n "$py_bin" ]; then
+    local path_chk=""
+    if ! path_chk="$("$py_bin" - "$out_file" "$INSTALL_DIR" "$INSTALL_DIR/data" 2>&1 <<'PYEOF'
+import os
+import sys
+
+out_p = os.path.realpath(os.path.abspath(sys.argv[1]))
+inst_p = os.path.realpath(os.path.abspath(sys.argv[2]))
+data_p = os.path.realpath(os.path.abspath(sys.argv[3]))
+for label, base in (("数据目录", data_p), ("安装目录", inst_p)):
+    if out_p == base or out_p.startswith(base + os.sep):
+        print(f"备份输出路径位于{label}内部（{out_p}），可能导致递归打包自身或卸载误删，请改存到 /root 或 /tmp 等外部目录。")
+        sys.exit(1)
+PYEOF
+    )"; then
+      err "$path_chk"
+      return 1
+    fi
+  else
+    local abs_out
+    abs_out="$(readlink -m "$out_file" 2>/dev/null || printf '%s' "$out_file")"
+    case "$abs_out" in
+      "$INSTALL_DIR"|"$INSTALL_DIR"/*)
+        err "备份输出路径不能位于安装目录（${INSTALL_DIR}）内部，请改存到 /root 等外部目录。"
+        return 1
+        ;;
+    esac
+  fi
+
+  # 打包前检查目标目录与临时目录剩余磁盘空间（至少预留数据大小 2 倍 + 10 兆安全余量）
+  local out_dir check_dir data_kb need_kb avail_out_kb avail_tmp_kb
+  out_dir="$(dirname "$out_file")"
+  check_dir="$out_dir"
+  while [ ! -d "$check_dir" ] && [ "$check_dir" != "/" ] && [ "$check_dir" != "." ]; do
+    check_dir="$(dirname "$check_dir")"
+  done
+  [ -d "$check_dir" ] || check_dir="/"
+  data_kb="$(du -sk "$INSTALL_DIR/data" 2>/dev/null | awk '{print $1}' || echo 0)"
+  if ! [[ "$data_kb" =~ ^[0-9]+$ ]]; then data_kb=0; fi
+  need_kb=$(( data_kb * 2 + 10240 ))
+  avail_out_kb="$(df -Pk "$check_dir" 2>/dev/null | awk 'NR==2{print $4}' || true)"
+  if [[ "$avail_out_kb" =~ ^[0-9]+$ ]] && [ "$avail_out_kb" -lt "$need_kb" ]; then
+    err "备份目标分区可用空间不足（当前约 $((avail_out_kb / 1024)) 兆，预计至少需要 $((need_kb / 1024)) 兆），请清理磁盘或更换输出路径。"
+    return 1
+  fi
+  avail_tmp_kb="$(df -Pk /tmp 2>/dev/null | awk 'NR==2{print $4}' || true)"
+  if [[ "$avail_tmp_kb" =~ ^[0-9]+$ ]] && [ "$avail_tmp_kb" -lt "$need_kb" ]; then
+    err "系统临时分区 /tmp 可用空间不足（当前约 $((avail_tmp_kb / 1024)) 兆，预计至少需要 $((need_kb / 1024)) 兆），请先清理磁盘空间。"
+    return 1
+  fi
+
   if [ "$DRY_RUN" = "1" ]; then
     info "[预演] 将生成一致性数据热备份并打包到：${out_file}（权限 600）"
     return 0
   fi
 
-  local out_dir
-  out_dir="$(dirname "$out_file")"
   mkdir -p "$out_dir"
 
   local stage
@@ -1583,10 +1954,9 @@ do_backup_data() {
 
   # 若存在本地数据库文件，使用 SQLite 在线备份 API 生成一致性快照，避免热打包时事务写半截
   if [ -f "$INSTALL_DIR/data/panel.db" ]; then
-    py_bin="$(pick_python_bin || true)"
     if [ -n "$py_bin" ]; then
-      rm -f "$stage/data/panel.db" "$stage/data/panel.db-wal" "$stage/data/panel.db-shm"
-      "$py_bin" - "$INSTALL_DIR/data/panel.db" "$stage/data/panel.db" <<'PYEOF'
+      rm -f "$stage/data/panel.db" "$stage/data/panel.db-wal" "$stage/data/panel.db-shm" "$stage/data/panel.db-journal"
+      if ! "$py_bin" - "$INSTALL_DIR/data/panel.db" "$stage/data/panel.db" <<'PYEOF'
 import sqlite3
 import sys
 
@@ -1599,6 +1969,10 @@ finally:
     dst.close()
     src.close()
 PYEOF
+      then
+        cleanup_temp_stage
+        die "生成本地数据库一致性快照失败，请检查数据库文件是否损坏或被异常占用。"
+      fi
       chmod 600 "$stage/data/panel.db" 2>/dev/null || true
     fi
   fi
@@ -1772,11 +2146,17 @@ PYEOF
     }
   fi
 
-  # 收紧待恢复目录权限，并清理可能残留的 WAL 临时文件
+  # 收紧待恢复目录权限，彻底清理待恢复快照中可能携带的旧 WAL/SHM/JOURNAL 临时文件并做数据库完整性预检
   chmod 700 "$stage/data"
   find "$stage/data" -type d -exec chmod 700 {} + 2>/dev/null || true
   find "$stage/data" -type f -exec chmod 600 {} + 2>/dev/null || true
-  rm -f "$stage/data/panel.db-wal" "$stage/data/panel.db-shm"
+  rm -f "$stage/data/panel.db-wal" "$stage/data/panel.db-shm" "$stage/data/panel.db-journal"
+  if [ -f "$stage/data/panel.db" ]; then
+    if ! verify_sqlite_integrity "$stage/data/panel.db"; then
+      cleanup_temp_stage
+      die "备份包内的本地数据库文件已损坏，已拒绝恢复（当前数据与运行服务不受任何影响）。"
+    fi
+  fi
 
   local rollback_dir="$INSTALL_DIR/data.before-restore.$$"
   info "正在安全停止服务 ${svc} 并切换数据目录..."
@@ -1786,12 +2166,21 @@ PYEOF
     mv "$INSTALL_DIR/data" "$rollback_dir"
   fi
   mv "$stage/data" "$INSTALL_DIR/data"
+  # 切换后再次彻底清理无关的旧 WAL/SHM/JOURNAL，严防 SQLite 重放脏 WAL 导致新库损坏
+  rm -f "$INSTALL_DIR/data/panel.db-wal" "$INSTALL_DIR/data/panel.db-shm" "$INSTALL_DIR/data/panel.db-journal"
   cleanup_temp_stage
 
-  info "正在重新启动服务 ${svc} 并做健康核验..."
+  info "正在重新启动服务 ${svc} 并做健康与数据库完整性核验..."
   systemctl reset-failed "$svc" 2>/dev/null || true
+  local restore_ok=1
   if ! systemctl restart "$svc" || ! verify_panel_health "$port"; then
-    warn "恢复后服务启动或健康探针未通过，正在自动回滚到恢复前的数据..."
+    restore_ok=0
+  elif [ -f "$INSTALL_DIR/data/panel.db" ] && ! verify_sqlite_integrity "$INSTALL_DIR/data/panel.db"; then
+    restore_ok=0
+  fi
+
+  if [ "$restore_ok" = "0" ]; then
+    warn "恢复后服务健康探针或数据库完整性核验未通过，正在自动回滚到恢复前的数据..."
     systemctl stop "$svc" 2>/dev/null || true
     rm -rf "$INSTALL_DIR/data"
     if [ -d "$rollback_dir" ]; then
@@ -1808,7 +2197,7 @@ PYEOF
   fi
 
   rm -rf "$rollback_dir" 2>/dev/null || true
-  ok "已成功从备份包恢复全部账号数据与运行记录，服务运行正常！"
+  ok "已成功从备份包恢复全部账号数据与运行记录，服务健康与数据库完整性（integrity_check=ok）全部通过！"
   info "提示：管理员登录密码也已随备份包一并还原；若忘记旧密码，可在菜单中选「重置网页管理员密码」。"
 }
 
@@ -1924,9 +2313,12 @@ do_uninstall() {
     rm -f "$unit_file"
     systemctl daemon-reload
     if [ -L "$SHORTCUT_BIN" ]; then
-      local target_link
+      local expected_script raw_link target_link
+      expected_script="$(readlink -f "$INSTALL_DIR/install.sh" 2>/dev/null || printf '%s' "$INSTALL_DIR/install.sh")"
+      raw_link="$(readlink "$SHORTCUT_BIN" 2>/dev/null || true)"
       target_link="$(readlink -f "$SHORTCUT_BIN" 2>/dev/null || true)"
-      if [ "$target_link" = "$INSTALL_DIR/install.sh" ] || [ "$svc" = "$DEFAULT_SERVICE_NAME" ]; then
+      # 严格核对软链确实指向当前安装目录下的 install.sh 才删除，绝不误删指向他处的文件
+      if [ "$target_link" = "$expected_script" ] || [ "$raw_link" = "$INSTALL_DIR/install.sh" ]; then
         rm -f "$SHORTCUT_BIN"
       fi
     fi
@@ -2111,6 +2503,7 @@ run_menu_action() {
   (
     set -euo pipefail
     trap on_signal INT TERM
+    trap cleanup_temp_stage EXIT
     "$action_fn"
     printf '%s' "$INSTALL_DIR" > "$dir_handoff"
   )
@@ -2203,12 +2596,13 @@ run_interactive_menu() {
       printf '    %s7)%s 一键升级到最新版 %s（保留账号数据，失败自动回滚）%s\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
       printf '    %s8)%s 备份账号数据与配置 %s（热备份打包，权限 600）%s\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
       printf '    %s9)%s 从备份恢复账号与配置 %s（支持选包恢复，失败自动回滚）%s\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
-      printf '   %s10)%s 卸载本面板 %s（默认保留账号数据）%s\n' "$C_RED" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+      printf '   %s10)%s 生成脱敏排障体检报告 %s（不含密码令牌，方便复制求助）%s\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+      printf '   %s11)%s 卸载本面板 %s（默认保留账号数据）%s\n' "$C_RED" "$C_RESET" "$C_DIM" "$C_RESET" >&2
       printf '    %s0)%s 退出菜单\n' "$C_DIM" "$C_RESET" >&2
       printf '  ────────────────────────────────────────────────────────\n' >&2
 
       local pick=""
-      printf '  请输入数字序号 [0-10]: ' >&2
+      printf '  请输入数字序号 [0-11]: ' >&2
       if ! read_line_tty pick; then
         printf '\n' >&2
         info "输入已结束，已退出管理菜单。"
@@ -2225,9 +2619,10 @@ run_interactive_menu() {
         7) run_menu_action do_upgrade; pause_menu ;;
         8) run_menu_action menu_backup_data; pause_menu ;;
         9) run_menu_action menu_restore_data; pause_menu ;;
-        10) run_menu_action do_uninstall; pause_menu ;;
+        10) run_menu_action do_diagnose; pause_menu ;;
+        11) run_menu_action do_uninstall; pause_menu ;;
         0|q|Q|exit) info "已退出管理菜单（随时输入 wbcheckin 可重新打开）。"; exit 0 ;;
-        *) warn "无效选项「$pick」，请输入 0 到 10 之间的数字。" ;;
+        *) warn "无效选项「$pick」，请输入 0 到 11 之间的数字。" ;;
       esac
     fi
   done
@@ -2254,6 +2649,7 @@ parse_args() {
       --skip-dns-check) SKIP_DNS_CHECK=1; shift ;;
       --purge) PURGE_DATA=1; shift ;;
       --status) DO_STATUS=1; shift ;;
+      --diagnose) DO_DIAGNOSE=1; shift ;;
       --upgrade) DO_UPGRADE=1; shift ;;
       --uninstall) DO_UNINSTALL=1; shift ;;
       --reset-password)
@@ -2327,10 +2723,11 @@ main() {
     INSTALL_DIR="${INSTALL_DIR_SELF:-$DEFAULT_INSTALL_DIR}"
   fi
 
-  # 只读查询、备份、恢复、重置密码与卸载绝不触发自动安装系统依赖
-  case "${DO_STATUS}${DO_UNINSTALL}${DO_RESET_PWD}${DO_BACKUP}${DO_RESTORE}" in *1*) AUTO_DEPS=0 ;; esac
+  # 只读查询、体检、备份、恢复、重置密码与卸载绝不触发自动安装系统依赖
+  case "${DO_STATUS}${DO_DIAGNOSE}${DO_UNINSTALL}${DO_RESET_PWD}${DO_BACKUP}${DO_RESTORE}" in *1*) AUTO_DEPS=0 ;; esac
 
   if [ "$DO_STATUS" = "1" ]; then do_status; exit 0; fi
+  if [ "$DO_DIAGNOSE" = "1" ]; then do_diagnose; exit 0; fi
   if [ "$DO_BACKUP" = "1" ]; then do_backup_data; exit 0; fi
   if [ "$DO_RESTORE" = "1" ]; then do_restore_data; exit 0; fi
   if [ "$DO_RESET_PWD" = "1" ]; then do_reset_password; exit 0; fi

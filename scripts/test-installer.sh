@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WorkBuddy 自动签到面板 · 一键安装脚本全量自动化回归套件（含虚拟终端交互菜单与回滚/备份恢复测试，仅在测试机运行）
+# WorkBuddy 自动签到面板 · 一键安装脚本全量自动化回归套件（含边界单测、脏 WAL 恢复、损坏 venv 自愈、--diagnose 脱敏与虚拟终端交互菜单，仅在测试机运行）
 set -euo pipefail
 
 SRC_DIR="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -14,10 +14,12 @@ NEW_PASS="NewPass_2026_OK!"
 PWN_MARKER="/tmp/wb_pwned_${STAMP}"
 BAK_FILE="/tmp/wb_test_backup_${STAMP}.tar.gz"
 EVIL_BAK="/tmp/wb_evil_backup_${STAMP}.tar.gz"
+CORRUPT_BAK="/tmp/wb_corrupt_db_${STAMP}.tar.gz"
 EVIL_ESCAPE="/tmp/wb_tar_escape_${STAMP}"
 BAD_SYNTAX_SRC="/tmp/wb_bad_syntax_${STAMP}"
 BAD_RUNTIME_SRC="/tmp/wb_bad_runtime_${STAMP}"
 FAKE_CADDY="/tmp/wb_fake_caddy_${STAMP}"
+FAKE_CADDY_NONL="/tmp/wb_fake_caddy_nonl_${STAMP}"
 
 PASS=0
 FAIL=0
@@ -36,14 +38,17 @@ cleanup() {
   systemctl daemon-reload 2>/dev/null || true
   rm -rf \
     "$TEST_DIR" "$MENU_DIR" "$PWN_MARKER" \
-    "$BAK_FILE" "$EVIL_BAK" "$EVIL_ESCAPE" \
-    "$BAD_SYNTAX_SRC" "$BAD_RUNTIME_SRC" "$FAKE_CADDY" "${FAKE_CADDY}.bak-"* \
+    "$BAK_FILE" "$EVIL_BAK" "$CORRUPT_BAK" "$EVIL_ESCAPE" \
+    "$BAD_SYNTAX_SRC" "$BAD_RUNTIME_SRC" \
+    "$FAKE_CADDY" "${FAKE_CADDY}.bak-"* \
+    "$FAKE_CADDY_NONL" "${FAKE_CADDY_NONL}.bak-"* \
     "/tmp/wb_inst_${STAMP}.log" "/tmp/wb_upg_${STAMP}.log" \
-    "/tmp/wb_upg_bad_${STAMP}.log" "/tmp/wb_menu_${STAMP}.log"
+    "/tmp/wb_upg_bad_${STAMP}.log" "/tmp/wb_upg_venv_${STAMP}.log" \
+    "/tmp/wb_menu_${STAMP}.log"
 }
 trap cleanup EXIT
 
-printf '=== 开始运行一键安装脚本全量回归套件（CLI + 边界单测 + 回滚恢复 + 交互菜单，测试标识：%s） ===\n' "$STAMP"
+printf '=== 开始运行一键安装脚本全量回归套件（CLI + 边界单测 + 脏WAL恢复 + venv自愈 + 脱敏体检 + 交互菜单，测试标识：%s） ===\n' "$STAMP"
 
 # 1. 语法与纯 LF 换行检查
 if bash -n "$INSTALLER"; then pass "bash -n 语法检查"; else fail "bash -n 语法检查"; fi
@@ -59,8 +64,9 @@ fi
 help_out="$(bash "$INSTALLER" --help 2>&1 || true)"
 if printf '%s' "$help_out" | grep -qF -e "wbcheckin" \
    && printf '%s' "$help_out" | grep -qF -e "--backup" \
-   && printf '%s' "$help_out" | grep -qF -e "--restore"; then
-  pass "--help 包含新手菜单、快捷命令与备份恢复参数说明"
+   && printf '%s' "$help_out" | grep -qF -e "--restore" \
+   && printf '%s' "$help_out" | grep -qF -e "--diagnose"; then
+  pass "--help 包含新手菜单、快捷命令、备份恢复与脱敏体检说明"
 else
   fail "--help 缺少关键说明"
 fi
@@ -87,6 +93,13 @@ else
   fail "拼错参数 --restor 未给出预期提示：$out3"
 fi
 
+out4="$(bash "$INSTALLER" --diagnoz 2>&1 || true)"
+if printf '%s' "$out4" | grep -qF -e "--diagnose"; then
+  pass "拼错参数 --diagnoz 给出 --diagnose 纠错建议"
+else
+  fail "拼错参数 --diagnoz 未给出预期提示：$out4"
+fi
+
 # 4. 非法参数与路径穿越快速拦截
 check_bad_arg() {
   local desc="$1"; shift
@@ -109,7 +122,7 @@ check_bad_arg "--domain bad_domain" --domain bad_domain
 check_bad_arg "--bind 999.999.999.999（越界地址）" --bind 999.999.999.999
 check_bad_arg "--password 过短" --password short
 
-# 5. 内部核心逻辑隔离单测（POSIX awk 兼容 mawk + 共享 Caddy 冲突检测与幂等摘除）
+# 5. 内部核心逻辑隔离单测（POSIX awk 兼容 mawk + 共享 Caddy 冲突检测、无尾换行接入与幂等摘除）
 #    完全在 /tmp 临时文件内运行，绝不碰宿主真实 /etc/caddy/Caddyfile
 cat > "$FAKE_CADDY" <<'EOF'
 # comment.example.com {
@@ -120,6 +133,8 @@ foo.example.com, dup.example.com {
     reverse_proxy 127.0.0.1:9002
 }
 EOF
+# 构造末尾缺少换行符的模拟 Caddyfile（最后字节为 '}' 而非 0x0a）
+printf 'keep.example.com {\n    reverse_proxy 127.0.0.1:9009\n}' > "$FAKE_CADDY_NONL"
 
 unit_res="$(
   bash -euo pipefail -c '
@@ -150,24 +165,27 @@ unit_res="$(
     # 验证多域名逗号行精确拦截冲突
     if ! check_caddy_domain_conflict "$2" "dup.example.com" "testsvc"; then echo "FAIL:comma_missed"; exit 1; fi
 
-    # 验证标记块写入后摘除不残留多余空行
+    # 验证标准文件写入托管块后摘除不残留多余空行
     before_md5="$(md5sum "$2" | awk "{print \$1}")"
-    cat >> "$2" <<BLK
-
-# >>> testsvc managed block —— 测试 >>>
-new.example.com {
-    reverse_proxy 127.0.0.1:18765
-}
-# <<< testsvc managed block <<<
-BLK
+    append_caddy_managed_block "$2" "new.example.com" "18765" "testsvc"
     strip_caddy_managed_block "$2" "testsvc"
     after_md5="$(md5sum "$2" | awk "{print \$1}")"
     [ "$before_md5" = "$after_md5" ] || { echo "FAIL:strip_not_clean"; exit 1; }
+
+    # 验证无末尾换行符的 Caddyfile 接入托管块不粘连原末行，且摘除后原末行完好无损
+    append_caddy_managed_block "$3" "panel.example.com" "18766" "testsvc"
+    grep -qx "}" "$3" || { echo "FAIL:nonl_brace_glued"; exit 1; }
+    grep -qF -e "# >>> testsvc managed block" "$3" || { echo "FAIL:nonl_block_missing"; exit 1; }
+    strip_caddy_managed_block "$3" "testsvc"
+    if grep -qF -e "testsvc managed block" "$3"; then echo "FAIL:nonl_strip_leftover"; exit 1; fi
+    expected_nonl="$(printf "keep.example.com {\n    reverse_proxy 127.0.0.1:9009\n}\n")"
+    actual_nonl="$(cat "$3")"
+    [ "$actual_nonl" = "$expected_nonl" ] || { echo "FAIL:nonl_corrupted_orig"; exit 1; }
     echo "UNIT_OK"
-  ' _ "$INSTALLER" "$FAKE_CADDY" 2>&1 || true
+  ' _ "$INSTALLER" "$FAKE_CADDY" "$FAKE_CADDY_NONL" 2>&1 || true
 )"
 if printf '%s' "$unit_res" | grep -qF -e "UNIT_OK"; then
-  pass "POSIX awk 端口区间解析 + Caddy 冲突检测（点号转义/注释/多域名）+ 无空行摘除全通过"
+  pass "POSIX awk 端口区间 + Caddy 冲突检测 + 无尾换行安全接入与摘除全通过"
 else
   fail "内部单测异常：$unit_res"
 fi
@@ -240,7 +258,14 @@ else
   fail "发生配置文件命令注入！"
 fi
 
-# 12. 一致性热备份（--backup）+ 一键恢复（--restore --yes）+ 恶意穿越备份包拦截
+# 12. 一致性热备份（--backup 防自递归）+ 脏 WAL/SHM 清理与完整性恢复 + 损坏库拦截 + 恶意穿越拦截
+if bash "$TEST_DIR/install.sh" --backup "$TEST_DIR/data/self.tar.gz" >/dev/null 2>&1 \
+   || bash "$TEST_DIR/install.sh" --backup "$TEST_DIR/inside.tar.gz" >/dev/null 2>&1; then
+  fail "--backup 未拦截落入安装目录或 data 目录内部的递归危险路径！"
+else
+  pass "--backup 成功拦截落入安装目录/data 目录内部的备份路径"
+fi
+
 printf 'before-backup-v1\n' > "$TEST_DIR/data/restore_marker.txt"
 chmod 600 "$TEST_DIR/data/restore_marker.txt"
 if bash "$TEST_DIR/install.sh" --backup "$BAK_FILE" >/dev/null 2>&1 \
@@ -251,15 +276,59 @@ else
   fail "--backup 热备份失败或权限不符合 600"
 fi
 
+# 12b. 故意向当前 data/ 注入脏 panel.db-wal 与 panel.db-shm 后执行恢复，验证清理彻底且 PRAGMA integrity_check=ok
 printf 'mutated-after-backup\n' > "$TEST_DIR/data/restore_marker.txt"
+python3 - "$TEST_DIR/data/panel.db-wal" "$TEST_DIR/data/panel.db-shm" <<'PYEOF'
+import sys
+for p in sys.argv[1:]:
+    with open(p, "wb") as fp:
+        fp.write(b"CORRUPT_DIRTY_WAL_GARBAGE_BYTES_" * 64)
+PYEOF
 if bash "$TEST_DIR/install.sh" --restore "$BAK_FILE" --yes >/dev/null 2>&1 \
    && [ "$(cat "$TEST_DIR/data/restore_marker.txt" 2>/dev/null || true)" = "before-backup-v1" ]; then
-  pass "--restore --yes 完整还原备份数据且服务健康探针通过"
+  db_ok="$(python3 - "$TEST_DIR/data/panel.db" <<'PYEOF'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=10)
+try:
+    row = conn.execute("PRAGMA integrity_check").fetchone()
+    print(row[0] if row else "bad")
+finally:
+    conn.close()
+PYEOF
+  )"
+  h_after_res="$(curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null || true)"
+  if [ "$db_ok" = "ok" ] && printf '%s' "$h_after_res" | grep -q '"ok": *true'; then
+    pass "--restore --yes 清除脏 WAL/SHM、完整还原数据并通过 SQLite integrity_check=ok 与健康探针"
+  else
+    fail "--restore 后数据库校验或健康接口异常（db=$db_ok health=$h_after_res）"
+  fi
 else
-  fail "--restore --yes 数据恢复未还原预期内容或健康检查未通过"
+  fail "--restore --yes 在脏 WAL 场景下恢复失败"
 fi
 
-# 构造同时含合法 data/config.json 与路径穿越成员（../escape 及 ../../data/pwn.txt）的恶意备份包，必须触发目录穿越拦截而非空包失败
+# 12c. 构造内含损坏 SQLite 数据库的备份包，必须被完整性门禁拒绝且现网服务零损伤
+python3 - "$CORRUPT_BAK" <<'PYEOF'
+import io
+import sys
+import tarfile
+
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    for name, raw in (("data/config.json", b"{}"), ("data/panel.db", b"NOT_A_VALID_SQLITE_FILE_" * 16)):
+        info = tarfile.TarInfo(name=name)
+        info.size = len(raw)
+        tf.addfile(info, io.BytesIO(raw))
+PYEOF
+corrupt_out=""
+if corrupt_out="$(bash "$TEST_DIR/install.sh" --restore "$CORRUPT_BAK" --yes 2>&1)"; then
+  fail "损坏 SQLite 数据库备份包竟通过了 --restore！"
+elif printf '%s' "$corrupt_out" | grep -qF -e "完整性" \
+     && [ "$(cat "$TEST_DIR/data/restore_marker.txt" 2>/dev/null || true)" = "before-backup-v1" ]; then
+  pass "--restore 成功拦截损坏的 panel.db 备份包并保护现有数据完好"
+else
+  fail "损坏数据库备份包拦截输出异常（输出：$corrupt_out）"
+fi
+
+# 12d. 构造同时含合法 data/config.json 与路径穿越成员（../escape 及 ../../data/pwn.txt）的恶意备份包，必须触发目录穿越拦截
 python3 - "$EVIL_BAK" "$(basename "$EVIL_ESCAPE")" <<'PYEOF'
 import io
 import sys
@@ -288,14 +357,14 @@ else
   fail "恶意备份包未命中目录穿越拦截或发生意外写入（输出：$evil_out）"
 fi
 
-# 13. 原地升级（正常升级 + 语法错误拦截 + 运行期健康失败自动回滚）
+# 13. 原地升级（正常升级 + 语法错误拦截 + 运行期健康失败自动回滚 + 损坏 venv 自动重建自愈）
 if bash "$TEST_DIR/install.sh" --upgrade --yes --source-dir "$SRC_DIR" >"/tmp/wb_upg_${STAMP}.log" 2>&1; then
   pass "--upgrade 带健康门禁原地升级通过"
 else
   fail "--upgrade 失败（尾行：$(tail -n 10 "/tmp/wb_upg_${STAMP}.log" | tr '\n' ' ')）"
 fi
 
-# 13a. 坏源码语法门禁（改坏 panel/auth.py，此前版本未检此文件）
+# 13a. 坏源码语法门禁（改坏 panel/auth.py）
 mkdir -p "$BAD_SYNTAX_SRC"
 cp -a "$SRC_DIR/panel" "$SRC_DIR/engine" "$SRC_DIR/requirements.txt" "$BAD_SYNTAX_SRC/"
 printf '\ndef broken_syntax(:\n' >> "$BAD_SYNTAX_SRC/panel/auth.py"
@@ -330,6 +399,21 @@ else
   fi
 fi
 
+# 13c. 故意破坏 .venv/bin/python 为失效死软链后执行 --upgrade，验证自动重建独立虚拟环境并恢复服务健康
+ln -sf "/nonexistent/broken-python-${STAMP}" "$TEST_DIR/.venv/bin/python"
+if bash "$TEST_DIR/install.sh" --upgrade --yes --source-dir "$SRC_DIR" >"/tmp/wb_upg_venv_${STAMP}.log" 2>&1 \
+   && grep -qF -e "自动重建" "/tmp/wb_upg_venv_${STAMP}.log" \
+   && "$TEST_DIR/.venv/bin/python" -c "import requests" >/dev/null 2>&1; then
+  h_after_venv="$(curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null || true)"
+  if printf '%s' "$h_after_venv" | grep -q '"ok": *true'; then
+    pass "损坏 .venv/bin/python 软链后 --upgrade 自动重建虚拟环境并恢复服务健康"
+  else
+    fail "损坏 venv 重建后健康探针未通过：$h_after_venv"
+  fi
+else
+  fail "损坏 .venv/bin/python 后自动重建失败（尾行：$(tail -n 12 "/tmp/wb_upg_venv_${STAMP}.log" | tr '\n' ' ')）"
+fi
+
 # 14. 重置密码后旧密码失效、新密码可用
 if bash "$TEST_DIR/install.sh" --reset-password "$NEW_PASS" >/dev/null 2>&1; then
   old_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/api/auth/login" \
@@ -343,6 +427,76 @@ if bash "$TEST_DIR/install.sh" --reset-password "$NEW_PASS" >/dev/null 2>&1; the
   fi
 else
   fail "--reset-password 执行失败"
+fi
+
+# 14b. --diagnose 脱敏排障体检报告验证（退出码 0、含关键诊断节且零密码/令牌/密钥泄漏）
+diag_rc=0
+diag_out="$(bash "$TEST_DIR/install.sh" --diagnose 2>&1)" || diag_rc=$?
+if [ "$diag_rc" = "0" ] \
+   && printf '%s' "$diag_out" | grep -qF -e "[1] 基础环境" \
+   && printf '%s' "$diag_out" | grep -qF -e "[2] 安装与服务状态" \
+   && printf '%s' "$diag_out" | grep -qF -e "[3] 网络监听、反向代理与防火墙" \
+   && printf '%s' "$diag_out" | grep -qF -e "[4] 最近 20 条脱敏错误与关键服务日志" \
+   && printf '%s' "$diag_out" | grep -qF -e "本地健康探针：正常响应" \
+   && printf '%s' "$diag_out" | grep -qF -e "integrity_check=ok" \
+   && ! printf '%s' "$diag_out" | grep -qF -e "$TEST_PASS" \
+   && ! printf '%s' "$diag_out" | grep -qF -e "$NEW_PASS" \
+   && ! printf '%s' "$diag_out" | grep -qE 'eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}'; then
+  pass "--diagnose 脱敏体检报告退出码 0、信息完整且零密码/令牌泄露"
+else
+  fail "--diagnose 体检报告异常（rc=$diag_rc，摘录：$(printf '%s' "$diag_out" | head -n 15 | tr '\n' ' ')）"
+fi
+
+# 14c. 针对真实顶层字典结构 accounts_vault.json（{ "<账号标识>": { ... } }）验证 --diagnose 动态脱敏擦除生效
+if python3 - "$INSTALLER" <<'PYEOF'
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+sh_text = open(sys.argv[1], "r", encoding="utf-8").read()
+marker = "IFS= read -r -d '' py_sanitize <<'PYEOF' || true\n"
+assert marker in sh_text, "missing sanitize snippet"
+py_code = sh_text.split(marker, 1)[1].split("\nPYEOF\n", 1)[0]
+
+with tempfile.TemporaryDirectory() as td:
+    cfg_p = os.path.join(td, "config.json")
+    vault_p = os.path.join(td, "accounts_vault.json")
+    with open(cfg_p, "w", encoding="utf-8") as fp:
+        json.dump({"notify": {"policy": "fail", "pushplus_token": "FAKE_NOTIFY_KEY_998877"}}, fp)
+    # 真实 panel/storage.py 落盘格式：顶层字典键为账号标识，值为账号明细字典
+    with open(vault_p, "w", encoding="utf-8") as fp:
+        json.dump({
+            "FAKE_ACC_KEY_776655": {
+                "phone": "13900008899",
+                "access_token": "CUSTOM_AT_SECRET_ALPHA99",
+                "refresh_token": "CUSTOM_RT_SECRET_BETA88",
+            }
+        }, fp)
+    sample = (
+        "2026-12-04 12:00:00 ERROR 账号 FAKE_ACC_KEY_776655 凭证 "
+        "CUSTOM_AT_SECRET_ALPHA99 / CUSTOM_RT_SECRET_BETA88 通知 FAKE_NOTIFY_KEY_998877 "
+        "联系 test_demo@example.com 来源 203.0.113.45 监听 127.0.0.1:8765\n"
+    )
+    res = subprocess.run(["python3", "-c", py_code, cfg_p, vault_p], input=sample.encode("utf-8"), capture_output=True)
+    assert res.returncode == 0, res.stderr.decode("utf-8", "replace")
+    out = res.stdout.decode("utf-8")
+    for secret in (
+        "FAKE_ACC_KEY_776655",
+        "CUSTOM_AT_SECRET_ALPHA99",
+        "CUSTOM_RT_SECRET_BETA88",
+        "FAKE_NOTIFY_KEY_998877",
+        "test_demo@example.com",
+        "203.0.113.45",
+    ):
+        assert secret not in out, f"leaked {secret}: {out}"
+    assert "127.0.0.1:8765" in out
+PYEOF
+then
+  pass "--diagnose 真实顶层字典 accounts_vault.json 与通知密钥动态脱敏验证通过"
+else
+  fail "--diagnose 真实顶层字典 accounts_vault.json 动态脱敏验证失败"
 fi
 
 # 15. 默认卸载保留数据 + 重装恢复 + 彻底清空卸载
@@ -369,21 +523,22 @@ fi
 # 16. 真实虚拟终端（PTY）新手交互式主菜单端到端验证：
 #     选 4(环境自检) → 回车 → 选 1(一键极速安装) → 回车 → 选 1(查看状态) → 回车
 #     → 选 6(重置密码故意输入过短密码 123 触发报错，验证绝不退出菜单！) → 回车
-#     → 选 3(重启服务) → 回车 → 选 8(备份数据) → 回车
-#     → 选 10(卸载：中文回答「是」+「是」彻底清空) → 回车 → 选 0(退出)
+#     → 选 3(重启服务) → 回车 → 选 8(备份数据) → 回车 → 选 10(脱敏排障体检报告) → 回车
+#     → 选 11(卸载：中文回答「是」+「是」彻底清空) → 回车 → 选 0(退出)
 if command -v script >/dev/null 2>&1; then
   before_bak="$(find /root -maxdepth 1 -type f -name 'wb-checkin-backup-*.tar.gz' 2>/dev/null | sort || true)"
   menu_cmd="bash '$INSTALLER' --menu --dir '$MENU_DIR' --service-name '$MENU_SVC' --source-dir '$SRC_DIR'"
-  if printf '4\n\n1\n\n1\n\n6\n123\n\n3\n\n8\n\n10\n是\n是\n\n0\n' | timeout 180 script -qec "$menu_cmd" /dev/null >"/tmp/wb_menu_${STAMP}.log" 2>&1; then
+  if printf '4\n\n1\n\n1\n\n6\n123\n\n3\n\n8\n\n10\n\n11\n是\n是\n\n0\n' | timeout 180 script -qec "$menu_cmd" /dev/null >"/tmp/wb_menu_${STAMP}.log" 2>&1; then
     menu_out="$(cat "/tmp/wb_menu_${STAMP}.log")"
     if printf '%s' "$menu_out" | grep -qF -e "服务器环境自检结果" \
        && printf '%s' "$menu_out" | grep -qF -e "安装完成" \
        && printf '%s' "$menu_out" | grep -qF -e "本地健康探针：正常响应" \
        && printf '%s' "$menu_out" | grep -qF -e "已安全留在管理菜单中" \
        && printf '%s' "$menu_out" | grep -qF -e "热备份" \
+       && printf '%s' "$menu_out" | grep -qF -e "脱敏排障体检报告" \
        && [ ! -d "$MENU_DIR" ] \
        && [ ! -f "/etc/systemd/system/${MENU_SVC}.service" ]; then
-      pass "PTY 交互式新手大菜单全链路通过（自检→极速安装→状态→短密码容错留菜单→重启→热备份→中文确认彻底卸载）"
+      pass "PTY 交互式新手大菜单全链路通过（自检→极速安装→状态→短密码容错留菜单→重启→热备份→脱敏体检→中文确认彻底卸载）"
     else
       fail "PTY 交互式大菜单关键输出缺失或卸载残留（尾行：$(tail -n 20 "/tmp/wb_menu_${STAMP}.log" | tr '\n' ' ')）"
     fi

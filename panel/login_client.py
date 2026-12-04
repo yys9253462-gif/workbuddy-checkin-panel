@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""国内版短信验证码登录与单账号令牌刷新接口封装（逻辑对齐上游 workbuddy_login.py 与引擎）。"""
+"""国内版短信验证码登录与单账号令牌刷新接口封装（协议严格对齐上游 workbuddy_login.py 与引擎）。"""
 
 import re
 import secrets
@@ -8,19 +8,33 @@ import requests
 
 from .storage import decode_jwt_payload, validate_credential_pair
 
-# 国内版官方登录与令牌刷新接口常量
-CN_BASE = "https://www.codebuddy.cn"
+# 国内版官方登录与令牌刷新接口常量（严格对齐 engine/workbuddy_login.py v2.1 与 workbuddy_daily.py）
+CN_BASE = "https://www.workbuddy.cn"
 REFRESH_DOMAIN = "www.workbuddy.cn"
-SEND_SMS_URL = f"{CN_BASE}/v2/plugin/auth/phone/send-sms"
-LOGIN_URL = f"{CN_BASE}/v2/plugin/auth/login"
-REFRESH_URL = f"{CN_BASE}/v2/plugin/auth/token/refresh"
+SEND_SMS_URL = f"{CN_BASE}/v2/plugin/login/send-sms"
+LOGIN_URL = f"{CN_BASE}/v2/plugin/login/token"
+REFRESH_URL = "https://copilot.tencent.com/v2/plugin/auth/token/refresh"
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.7204.251 Safari/537.36"
 )
 
 PHONE_RE = re.compile(r"^\+?\d{6,15}$")
+CN_MOBILE_RE = re.compile(r"^1\d{10}$")
 SMS_CODE_RE = re.compile(r"^\d{4,8}$")
+
+
+def normalize_phone(phone: str) -> str:
+    """清洗手机号输入：去除空格横杠，若带 +86/0086/86 前缀且后接 11 位国内手机号则剥离国家码。"""
+    raw = re.sub(r"[\s\-()]+", "", str(phone or "").strip())
+    if not raw:
+        return ""
+    for prefix in ("+86", "0086", "86"):
+        if raw.startswith(prefix):
+            rest = raw[len(prefix):]
+            if CN_MOBILE_RE.match(rest):
+                return rest
+    return raw
 
 
 def _headers() -> dict:
@@ -67,7 +81,7 @@ def _parse_json_dict(resp: requests.Response) -> tuple:
 
 def send_sms_code(phone: str) -> dict:
     """向国内版手机号发送短信验证码。"""
-    clean_phone = str(phone or "").strip()
+    clean_phone = normalize_phone(phone)
     if not PHONE_RE.match(clean_phone):
         return {"ok": False, "message": "手机号格式不正确，请输入 11 位国内手机号"}
     try:
@@ -155,7 +169,7 @@ def verify_and_refresh_token(refresh_token: str, access_token: str = "") -> dict
 
 def login_with_sms(phone: str, sms_code: str, verify_refresh: bool = False) -> dict:
     """使用手机号与短信验证码登录国内版，校验结构后返回新令牌对。"""
-    clean_phone = str(phone or "").strip()
+    clean_phone = normalize_phone(phone)
     clean_code = str(sms_code or "").strip()
     if not PHONE_RE.match(clean_phone):
         return {"ok": False, "message": "手机号格式不正确"}
@@ -197,7 +211,7 @@ def login_with_sms(phone: str, sms_code: str, verify_refresh: bool = False) -> d
         at = ref["access_token"]
         rt = ref["refresh_token"]
 
-    resolved_phone = str(decode_jwt_payload(at).get("preferred_username") or clean_phone).strip()
+    resolved_phone = normalize_phone(str(decode_jwt_payload(at).get("preferred_username") or clean_phone))
     return {
         "ok": True,
         "phone": resolved_phone or clean_phone,

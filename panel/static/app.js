@@ -51,6 +51,35 @@
     ["dingtalk_secret", "钉钉机器人加签密钥（可选）", "开启加签时填写"],
   ];
 
+  // 与后端默认三档对齐的推荐调度方案（北京时间）
+  const RECOMMENDED_SCHEDULES = [
+    { id: "sch-morning", name: "早间签到", time: "07:00", mode: "full", enabled: true },
+    { id: "sch-noon", name: "午间补漏", time: "12:00", mode: "full", enabled: true },
+    { id: "sch-night", name: "夜猫子窗口", time: "23:30", mode: "full", enabled: true },
+  ];
+
+  // 上游国内版引擎真实支持的常用子任务别名速查清单
+  const TASK_ALIAS_DEFS = [
+    ["checkin", "每日签到与连签奖励"],
+    ["travel", "成长伙伴旅行领奖与出发"],
+    ["chat_5", "AI 对话 5 次活跃任务"],
+    ["lottery", "成长中心幸运抽奖"],
+    ["redeem", "连续登录积分兑换"],
+    ["gift", "活动礼包补偿领取"],
+    ["makeup", "断签日历自动补签"],
+    ["badges", "成长徽章检查与领取"],
+    ["blindbox", "旅行盲盒开启"],
+    ["buddy_info", "伙伴信息同步检查"],
+    ["desktop", "桌面端成长指纹任务"],
+  ];
+
+  const HEALTH_PRIORITY = {
+    expired: 0,
+    expiring: 1,
+    healthy: 2,
+    paused: 3,
+  };
+
   const state = {
     tab: "overview",
     overview: null,
@@ -68,9 +97,14 @@
     startingRun: false,
     logFilter: "all",
     logSearch: "",
+    logSearchDebounce: null,
     overviewAccountFilter: "all",
     accountFilter: "all",
     accountSearch: "",
+    accountSort: "priority",
+    selectedAccountIds: new Set(),
+    batchBusy: false,
+    trendItems: [],
     liveTimer: null,
     overviewTimer: null,
     clockTimer: null,
@@ -174,6 +208,20 @@
     return "即将触发";
   }
 
+  function normalizeCnPhone(rawPhone) {
+    const raw = String(rawPhone || "").trim().replace(/[\s\-()]+/g, "");
+    if (!raw) return "";
+    const prefixes = ["+86", "0086", "86"];
+    for (let i = 0; i < prefixes.length; i++) {
+      const p = prefixes[i];
+      if (raw.startsWith(p)) {
+        const rest = raw.slice(p.length);
+        if (/^1\d{10}$/.test(rest)) return rest;
+      }
+    }
+    return raw;
+  }
+
   function formatNumber(n) {
     const num = Number(n);
     if (!Number.isFinite(num)) return String(n);
@@ -239,7 +287,18 @@
     });
   }
 
+  function setModalBusy(busy) {
+    state.modalBusy = Boolean(busy);
+    if (!state.activeModalId) return;
+    const modal = $(state.activeModalId);
+    if (!modal) return;
+    modal.querySelectorAll(".btn-close, [data-close-modal]").forEach((btn) => {
+      btn.disabled = state.modalBusy;
+    });
+  }
+
   function openModal(id, focusEl) {
+    if (state.modalBusy) return;
     const modal = $(id);
     if (!modal) return;
     if (state.activeModalId && state.activeModalId !== id) {
@@ -252,8 +311,15 @@
     state.activeModalId = id;
     modal.classList.remove("hidden");
     document.body.classList.add("modal-open");
+    modal.querySelectorAll(".btn-close, [data-close-modal]").forEach((btn) => {
+      btn.disabled = false;
+    });
 
-    const target = focusEl || getFocusableIn(modal).find((el) => !el.classList.contains("btn-close")) || modal.querySelector(".btn-close");
+    const target =
+      focusEl ||
+      getFocusableIn(modal).find((el) => !el.classList.contains("btn-close")) ||
+      modal.querySelector(".btn-close") ||
+      modal.querySelector(".modal-card");
     if (target && typeof target.focus === "function") {
       requestAnimationFrame(() => target.focus());
     }
@@ -264,7 +330,12 @@
     const targetId = id || state.activeModalId;
     if (!targetId) return;
     const modal = $(targetId);
-    if (modal) modal.classList.add("hidden");
+    if (modal) {
+      modal.classList.add("hidden");
+      modal.querySelectorAll(".btn-close, [data-close-modal]").forEach((btn) => {
+        btn.disabled = false;
+      });
+    }
     if (targetId === "modal-confirm") {
       state.confirmCallback = null;
     } else if (targetId === "modal-remark") {
@@ -286,7 +357,12 @@
 
   function closeAllModals(force) {
     if (state.modalBusy && !force) return;
-    document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
+    document.querySelectorAll(".modal-backdrop").forEach((m) => {
+      m.classList.add("hidden");
+      m.querySelectorAll(".btn-close, [data-close-modal]").forEach((btn) => {
+        btn.disabled = false;
+      });
+    });
     state.activeModalId = null;
     state.confirmCallback = null;
     state.remarkTargetId = null;
@@ -303,7 +379,13 @@
     const modal = $(state.activeModalId);
     if (!modal || modal.classList.contains("hidden")) return;
     const list = getFocusableIn(modal);
-    if (!list.length) return;
+    if (!list.length) {
+      // 提交中全部控件禁用时，将焦点牢牢锁在弹窗卡片容器内防止逃逸到背景页
+      ev.preventDefault();
+      const card = modal.querySelector(".modal-card");
+      if (card && typeof card.focus === "function") card.focus();
+      return;
+    }
     const first = list[0];
     const last = list[list.length - 1];
     if (ev.shiftKey) {
@@ -318,6 +400,7 @@
   }
 
   function openConfirmModal(opts) {
+    if (state.modalBusy) return;
     const cfg = opts || {};
     $("modal-confirm-title").textContent = cfg.title || "确认执行操作";
     $("modal-confirm-desc").textContent = cfg.desc || "";
@@ -351,6 +434,7 @@
   }
 
   function openRemarkModal(accountId, maskedPhone, currentRemark) {
+    if (state.modalBusy) return;
     state.remarkTargetId = accountId;
     $("remark-account-label").textContent = "目标账号：" + (maskedPhone || "未知账号") + "（留空保存将清除备注）";
     const inp = $("remark-input");
@@ -405,6 +489,8 @@
     closeAllModals(true);
     stopTimers();
     state.modalBusy = false;
+    state.batchBusy = false;
+    state.selectedAccountIds.clear();
     $("app-view").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     const errBox = $("login-error");
@@ -458,6 +544,7 @@
     stopLiveTimer();
     if (state.overviewTimer) { clearInterval(state.overviewTimer); state.overviewTimer = null; }
     if (state.clockTimer) { clearInterval(state.clockTimer); state.clockTimer = null; }
+    if (state.logSearchDebounce) { clearTimeout(state.logSearchDebounce); state.logSearchDebounce = null; }
     resetSmsTimer();
   }
 
@@ -537,7 +624,7 @@
     const nowAlignCls = nowPct <= 7 ? " align-left" : (nowPct >= 93 ? " align-right" : "");
     const rawItems = Array.isArray(schedules) ? schedules : [];
 
-    // 过滤有效节点并按时间排序，计算边界对齐和错层防重叠
+    // 过滤有效节点并按时间排序，采用三轨道贪心避让算法防密集叠压与边缘裁切
     const parsed = [];
     rawItems.forEach((s) => {
       const parts = String(s.time || "").split(":");
@@ -551,29 +638,50 @@
     });
     parsed.sort((a, b) => a.mins - b.mins);
 
-    let lastLowPct = -999;
+    const laneRight = [-999, -999, -999];
+    let maxLaneUsed = 0;
+    const tagHalfWidth = 6.2;
+    const minGap = 1.4;
+
     const pinsHtml = parsed
       .map((entry) => {
         const s = entry.item;
         const pct = entry.pct;
         const alignCls = pct <= 9 ? " align-left" : (pct >= 91 ? " align-right" : "");
-        let staggered = false;
-        if (pct - lastLowPct < 10.5) {
-          staggered = true;
-        } else {
-          lastLowPct = pct;
+        const leftEdge = alignCls === " align-left" ? pct : (alignCls === " align-right" ? pct - tagHalfWidth * 2 : pct - tagHalfWidth);
+        const rightEdge = alignCls === " align-left" ? pct + tagHalfWidth * 2 : (alignCls === " align-right" ? pct : pct + tagHalfWidth);
+
+        let chosenLane = -1;
+        for (let lane = 0; lane < laneRight.length; lane++) {
+          if (leftEdge >= laneRight[lane] + minGap) {
+            chosenLane = lane;
+            break;
+          }
         }
+        if (chosenLane === -1) {
+          // 极端密集时挑选最远（冲突最小）的轨道
+          chosenLane = 0;
+          for (let lane = 1; lane < laneRight.length; lane++) {
+            if (laneRight[lane] < laneRight[chosenLane]) chosenLane = lane;
+          }
+        }
+        laneRight[chosenLane] = Math.max(laneRight[chosenLane], rightEdge);
+        if (chosenLane > maxLaneUsed) maxLaneUsed = chosenLane;
+
         const disCls = s.enabled === false ? " disabled" : "";
-        const stagPinCls = staggered ? " is-staggered" : "";
-        const stagTagCls = staggered ? " is-staggered" : "";
+        const lanePinCls = chosenLane === 1 ? " lane-1 is-staggered" : (chosenLane >= 2 ? " lane-2" : "");
+        const laneTagCls = chosenLane === 1 ? " lane-1 is-staggered" : (chosenLane >= 2 ? " lane-2" : "");
         const title = escapeHtml((s.name || "定时") + " " + s.time + "（" + (MODE_LABEL[s.mode] || s.mode) + "）");
         return (
-          '<div class="tl-pin' + disCls + stagPinCls + '" style="left:' + pct.toFixed(2) + '%" title="' + title + '">' +
-          '  <span class="tl-pin-tag' + alignCls + stagTagCls + '">' + escapeHtml(s.time) + "</span>" +
+          '<div class="tl-pin' + disCls + lanePinCls + '" style="left:' + pct.toFixed(2) + '%" title="' + title + '">' +
+          '  <span class="tl-pin-tag' + alignCls + laneTagCls + '">' + escapeHtml(s.time) + "</span>" +
           "</div>"
         );
       })
       .join("");
+
+    el.classList.remove("tl-lanes-1", "tl-lanes-2", "tl-lanes-3");
+    el.classList.add("tl-lanes-" + (maxLaneUsed + 1));
 
     // 夜猫子窗口：00:00–08:00（0%..33.33%）与 23:00–24:00（95.83%..100%）
     el.innerHTML =
@@ -588,18 +696,152 @@
       '<div class="tl-ticks"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>';
   }
 
+  // ---------------- 近 7 天签到执行趋势微柱图 ----------------
+
+  function getBeijingDateKey(offsetDays) {
+    const now = new Date();
+    const utcMs = now.getTime() + now.getTimezoneOffset() * 60000;
+    const bj = new Date(utcMs + 8 * 3600000 + (offsetDays || 0) * 86400000);
+    const pad = (x) => (x < 10 ? "0" + x : String(x));
+    const y = bj.getFullYear();
+    const m = pad(bj.getMonth() + 1);
+    const d = pad(bj.getDate());
+    return { date: y + "-" + m + "-" + d, label: m + "-" + d };
+  }
+
+  function normalizeDailyTrend(rawTrend, recentRuns) {
+    if (Array.isArray(rawTrend) && rawTrend.length > 0) {
+      return rawTrend.slice(-7).map((item) => {
+        const dStr = String(item.date || item.day || "");
+        const success = Math.max(0, Number(item.success != null ? item.success : item.ok) || 0);
+        const partial = Math.max(0, Number(item.partial) || 0);
+        const failed = Math.max(0, Number(item.failed != null ? item.failed : item.fail) || 0);
+        const cancelled = Math.max(0, Number(item.cancelled) || 0);
+        const total = Math.max(success + partial + failed + cancelled, Number(item.total) || 0);
+        return {
+          date: dStr,
+          label: String(item.label || (dStr.length >= 10 ? dStr.slice(5, 10) : dStr)),
+          success,
+          partial,
+          failed,
+          cancelled,
+          total,
+        };
+      });
+    }
+    // 兼容未提供 daily_trend 的后端版本：按近 7 天北京时间日期从 recent_runs 兜底聚合
+    const buckets = [];
+    const byDate = {};
+    for (let offset = -6; offset <= 0; offset++) {
+      const info = getBeijingDateKey(offset);
+      const row = { date: info.date, label: info.label, success: 0, partial: 0, failed: 0, cancelled: 0, total: 0 };
+      buckets.push(row);
+      byDate[info.date] = row;
+    }
+    (Array.isArray(recentRuns) ? recentRuns : []).forEach((r) => {
+      const dayKey = String(r.started_at || "").slice(0, 10);
+      const b = byDate[dayKey];
+      if (!b) return;
+      if (r.status === "success") b.success += 1;
+      else if (r.status === "partial") b.partial += 1;
+      else if (r.status === "failed") b.failed += 1;
+      else if (r.status === "cancelled") b.cancelled += 1;
+      else return;
+      b.total += 1;
+    });
+    return buckets;
+  }
+
+  function formatTrendDayDetail(item) {
+    if (!item) return "按北京时间统计每日执行结果，悬停或点击柱条查看当日明细";
+    if (!item.total) return item.date + "：当日暂无已完成执行记录";
+    const parts = ["成功 " + item.success];
+    if (item.partial > 0) parts.push("部分 " + item.partial);
+    if (item.failed > 0) parts.push("失败 " + item.failed);
+    if (item.cancelled > 0) parts.push("中止 " + item.cancelled);
+    return item.date + "（共 " + item.total + " 次）：" + parts.join(" · ");
+  }
+
+  function renderOverviewTrend(data) {
+    const chart = $("overview-trend-chart");
+    const chip = $("trend-summary-chip");
+    const detailEl = $("trend-hover-detail");
+    if (!chart) return;
+
+    const items = normalizeDailyTrend(data && data.daily_trend, data && data.recent_runs);
+    state.trendItems = items;
+    const todayKey = getBeijingDateKey(0).date;
+    const maxTotal = items.reduce((m, x) => Math.max(m, x.total), 0);
+    const sumTotal = items.reduce((s, x) => s + x.total, 0);
+    const sumOk = items.reduce((s, x) => s + x.success, 0);
+    const okRate = sumTotal > 0 ? Math.round((sumOk / sumTotal) * 100) : 0;
+
+    if (chip) {
+      chip.textContent = sumTotal > 0 ? ("7 日 " + sumTotal + " 次 · 成功率 " + okRate + "%") : "7 日暂无记录";
+    }
+    if (detailEl) {
+      detailEl.textContent = sumTotal > 0
+        ? "按北京时间统计每日执行结果，悬停或点击柱条查看当日明细"
+        : "近 7 天暂无已完成签到记录，触发运行后将在此呈现每日趋势";
+    }
+
+    chart.innerHTML = items
+      .map((item, idx) => {
+        const isToday = item.date === todayKey;
+        const barH = maxTotal > 0 && item.total > 0 ? Math.max(18, Math.round((item.total / maxTotal) * 100)) : 0;
+        let segsHtml = '<div class="trend-empty-bar"></div>';
+        if (item.total > 0) {
+          const makeSeg = (cnt, cls) => {
+            if (!cnt) return "";
+            const h = Math.max(6, Math.round((cnt / item.total) * barH));
+            return '<span class="trend-seg ' + cls + '" style="height:' + h + '%"></span>';
+          };
+          segsHtml =
+            makeSeg(item.success, "trend-seg-ok") +
+            makeSeg(item.partial, "trend-seg-warn") +
+            makeSeg(item.failed, "trend-seg-danger") +
+            makeSeg(item.cancelled, "trend-seg-muted");
+        }
+        const tip = escapeHtml(formatTrendDayDetail(item));
+        return (
+          '<button type="button" class="trend-col' +
+          (item.total > 0 ? " has-data" : "") +
+          (isToday ? " is-today" : "") +
+          '" data-trend-idx="' + idx + '" title="' + tip + '" aria-label="' + tip + '">' +
+          '  <span class="trend-count">' + (item.total > 0 ? escapeHtml(item.total) : "·") + "</span>" +
+          '  <div class="trend-bar-track">' + segsHtml + "</div>" +
+          '  <span class="trend-date">' + escapeHtml(isToday ? "今日" : item.label) + "</span>" +
+          "</button>"
+        );
+      })
+      .join("");
+  }
+
   // ---------------- 总览与账号渲染 ----------------
+
+  function formatDiskUsage(kb) {
+    const n = Number(kb);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1024) return "存储 " + (n / 1024).toFixed(1) + " 兆";
+    return "存储 " + Math.round(n) + " 千字节";
+  }
 
   async function loadOverview(silent) {
     const seq = ++state.overviewReqSeq;
     const data = await api("/api/overview");
     if (seq !== state.overviewReqSeq) return;
     state.overview = data;
+    // 清理批量勾选中已不存在的账号标识
+    const validIds = new Set((data.accounts || []).map((a) => String(a.id)));
+    state.selectedAccountIds.forEach((id) => {
+      if (!validIds.has(id)) state.selectedAccountIds.delete(id);
+    });
     renderTopActiveBanner(data.active_run);
     renderSidebarInfo(data);
     renderExpiryAlertBanner(data.accounts || []);
     renderOverviewStats(data);
     renderDayTimeline("overview-timeline", (data.scheduler && data.scheduler.schedules) || []);
+    renderOverviewTrend(data);
     renderOverviewAccounts(data.accounts || []);
     renderOverviewRuns(data.recent_runs || []);
     renderAccountsManage(data.accounts || []);
@@ -728,9 +970,13 @@
 
     const eng = data.engine || {};
     $("stat-engine").textContent = eng.script_version || "未就绪";
-    const rssText = data.rss_mb > 0 ? "内存 " + data.rss_mb + " 兆 · " : "";
+    const subParts = [];
+    if (data.rss_mb > 0) subParts.push("内存 " + data.rss_mb + " 兆");
+    const diskText = formatDiskUsage(data.disk_usage_kb);
+    if (diskText) subParts.push(diskText);
     const chCount = (data.notify_configured || []).length;
-    $("stat-engine-sub").textContent = rssText + (chCount > 0 ? "已接 " + chCount + " 路推送" : "尚未配置告警推送");
+    subParts.push(chCount > 0 ? "已接 " + chCount + " 路推送" : "未配推送");
+    $("stat-engine-sub").textContent = subParts.join(" · ");
   }
 
   function renderLifespanRow(label, meta, maxDays, warnThreshold) {
@@ -816,7 +1062,7 @@
           '  <div class="account-card-head">' +
           '    <div class="account-identity">' +
           '      <div class="account-avatar ' + escapeHtml(acc.health) + '">' + escapeHtml(avatarTxt) + "</div>" +
-          "      <div>" +
+          '      <div class="account-identity-body">' +
           '        <div class="account-phone">' + escapeHtml(acc.masked_phone) + "</div>" +
           '        <div class="account-remark" title="' + escapeHtml(acc.remark || "未设备注") + '">' + escapeHtml(acc.remark || "未设备注") + "</div>" +
           "      </div>" +
@@ -913,6 +1159,104 @@
     renderOverviewAccounts((state.overview && state.overview.accounts) || []);
   }
 
+  function getAccountMinDaysLeft(acc) {
+    const vals = [];
+    [acc && acc.at_meta, acc && acc.rt_meta].forEach((m) => {
+      if (!m) return;
+      if (m.expired) {
+        vals.push(-999);
+      } else if (m.days_left != null && Number.isFinite(Number(m.days_left))) {
+        vals.push(Number(m.days_left));
+      }
+    });
+    return vals.length ? Math.min.apply(null, vals) : 9999;
+  }
+
+  function sortAccounts(list, mode) {
+    const arr = list.slice();
+    if (mode === "credits_desc") {
+      arr.sort((a, b) => {
+        const ca = a.last_summary && a.last_summary.credits_num != null && Number.isFinite(Number(a.last_summary.credits_num))
+          ? Number(a.last_summary.credits_num) : -1;
+        const cb = b.last_summary && b.last_summary.credits_num != null && Number.isFinite(Number(b.last_summary.credits_num))
+          ? Number(b.last_summary.credits_num) : -1;
+        if (cb !== ca) return cb - ca;
+        return String(a.masked_phone || "").localeCompare(String(b.masked_phone || ""));
+      });
+      return arr;
+    }
+    if (mode === "expiry_asc") {
+      arr.sort((a, b) => {
+        const da = getAccountMinDaysLeft(a);
+        const db = getAccountMinDaysLeft(b);
+        if (da !== db) return da - db;
+        return String(a.masked_phone || "").localeCompare(String(b.masked_phone || ""));
+      });
+      return arr;
+    }
+    // 默认智能排序：凭据失效与即将到期置顶，其次按到期升序
+    arr.sort((a, b) => {
+      const pa = Object.prototype.hasOwnProperty.call(HEALTH_PRIORITY, a.health) ? HEALTH_PRIORITY[a.health] : 9;
+      const pb = Object.prototype.hasOwnProperty.call(HEALTH_PRIORITY, b.health) ? HEALTH_PRIORITY[b.health] : 9;
+      if (pa !== pb) return pa - pb;
+      const da = getAccountMinDaysLeft(a);
+      const db = getAccountMinDaysLeft(b);
+      if (da !== db) return da - db;
+      return String(a.masked_phone || "").localeCompare(String(b.masked_phone || ""));
+    });
+    return arr;
+  }
+
+  function buildMaskedAccountSummary(acc) {
+    const sm = acc.last_summary || {};
+    const credits = sm.credits_num != null && Number.isFinite(Number(sm.credits_num))
+      ? formatNumber(sm.credits_num) + " 积分"
+      : (sm.credits_text || "暂无数据");
+    const atExp = (acc.at_meta && acc.at_meta.exp_str) || "未知";
+    const rtExp = (acc.rt_meta && acc.rt_meta.exp_str) || "未知";
+    const lines = [
+      "WorkBuddy 账号脱敏摘要",
+      "账号：" + (acc.masked_phone || "未知") + (acc.remark ? "（" + acc.remark + "）" : ""),
+      "状态：" + (acc.health_label || "未知") + "（" + (acc.enabled ? "已启用" : "已暂停") + "）",
+      "资产：" + credits +
+        "｜等级 " + (sm.level && sm.level !== "?" ? "Lv." + sm.level : "待查") +
+        "｜连签 " + (sm.checkin_streak != null && sm.checkin_streak !== "?" ? sm.checkin_streak + " 天" : "--") +
+        "｜活跃 " + (sm.active_streak != null && sm.active_streak !== "?" ? sm.active_streak + " 天" : "--"),
+      "访问到期：" + atExp + "｜刷新到期：" + rtExp,
+      "最近记录：" + (acc.last_message || "待执行") + (acc.last_run_at ? "（" + acc.last_run_at + "）" : ""),
+    ];
+    return lines.join("\n");
+  }
+
+  function updateBatchBar(visibleIds) {
+    const bar = $("accounts-batch-bar");
+    const checkAll = $("acc-select-all");
+    const cntEl = $("acc-selected-count");
+    const enableBtn = $("btn-batch-enable");
+    const pauseBtn = $("btn-batch-pause");
+    const clearBtn = $("btn-batch-clear");
+    if (!bar) return;
+
+    const totalVisible = visibleIds.length;
+    if (!totalVisible) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+
+    const selectedInVisible = visibleIds.filter((id) => state.selectedAccountIds.has(id)).length;
+    const totalSelected = state.selectedAccountIds.size;
+    if (checkAll) {
+      checkAll.checked = totalVisible > 0 && selectedInVisible === totalVisible;
+      checkAll.indeterminate = selectedInVisible > 0 && selectedInVisible < totalVisible;
+      checkAll.disabled = state.batchBusy;
+    }
+    if (cntEl) cntEl.textContent = "已选 " + totalSelected + " 个账号";
+    if (enableBtn) enableBtn.disabled = totalSelected === 0 || state.batchBusy;
+    if (pauseBtn) pauseBtn.disabled = totalSelected === 0 || state.batchBusy;
+    if (clearBtn) clearBtn.classList.toggle("hidden", totalSelected === 0);
+  }
+
   function renderAccountsManage(accounts) {
     const wrap = $("accounts-manage-list");
     const summaryEl = $("accounts-filter-summary");
@@ -923,26 +1267,30 @@
 
     if (!accounts.length) {
       if (summaryEl) summaryEl.textContent = "";
+      updateBatchBar([]);
       wrap.innerHTML = '<div class="empty-box"><div>当前账号保险库为空，请使用「短信验证码登录添加」或「批量粘贴导入」加入账号。</div></div>';
       return;
     }
 
     const kw = (state.accountSearch || "").trim().toLowerCase();
     const filter = state.accountFilter || "all";
-    const filtered = accounts.filter((acc) => {
-      if (filter !== "all" && acc.health !== filter) return false;
-      if (!kw) return true;
-      const haystack = [
-        acc.masked_phone,
-        acc.remark,
-        acc.health_label,
-        acc.last_message,
-        acc.at_meta && acc.at_meta.iss,
-      ]
-        .join(" ")
-        .toLowerCase();
-      return haystack.indexOf(kw) !== -1;
-    });
+    const filtered = sortAccounts(
+      accounts.filter((acc) => {
+        if (filter !== "all" && acc.health !== filter) return false;
+        if (!kw) return true;
+        const haystack = [
+          acc.masked_phone,
+          acc.remark,
+          acc.health_label,
+          acc.last_message,
+          acc.at_meta && acc.at_meta.iss,
+        ]
+          .join(" ")
+          .toLowerCase();
+        return haystack.indexOf(kw) !== -1;
+      }),
+      state.accountSort
+    );
 
     if (summaryEl) {
       summaryEl.textContent = (kw || filter !== "all")
@@ -951,6 +1299,7 @@
     }
 
     if (!filtered.length) {
+      updateBatchBar([]);
       wrap.innerHTML =
         '<div class="empty-box">' +
         "  <div>当前搜索或状态筛选条件下未找到匹配账号。</div>" +
@@ -959,8 +1308,12 @@
       return;
     }
 
+    updateBatchBar(filtered.map((a) => String(a.id)));
+
     wrap.innerHTML = filtered
       .map((acc) => {
+        const idStr = String(acc.id);
+        const checked = state.selectedAccountIds.has(idStr) ? " checked" : "";
         const badgeCls = HEALTH_BADGE[acc.health] || "badge-muted";
         const atExp = (acc.at_meta && acc.at_meta.exp_str) || "未知";
         const rtExp = (acc.rt_meta && acc.rt_meta.exp_str) || "未知";
@@ -970,29 +1323,67 @@
         return (
           '<div class="account-manage-row' + rowStateCls + '">' +
           '  <div class="account-identity">' +
+          '    <input type="checkbox" class="acc-select-check" data-acc-select="' + escapeHtml(idStr) + '" aria-label="勾选账号 ' + escapeHtml(acc.masked_phone) + '"' + checked + ">" +
           '    <div class="account-avatar ' + escapeHtml(acc.health) + '">' + escapeHtml(avatarTxt) + "</div>" +
-          '    <div class="stack-sm" style="gap:4px">' +
+          '    <div class="stack-sm account-identity-body" style="gap:4px">' +
           '      <div class="btn-group">' +
           '        <span class="account-phone">' + escapeHtml(acc.masked_phone) + "</span>" +
           '        <span class="badge ' + badgeCls + '">' + escapeHtml(acc.health_label) + "</span>" +
-          '        <span class="muted" style="font-size:12px">' + escapeHtml(acc.remark ? "备注：" + acc.remark : "未设备注") + "</span>" +
+          '        <span class="muted account-remark-inline">' + escapeHtml(acc.remark ? "备注：" + acc.remark : "未设备注") + "</span>" +
           "      </div>" +
           '      <div class="account-meta-line">访问到期：' + escapeHtml(atExp) + " ｜ 刷新到期：" + escapeHtml(rtExp) + " ｜ 最近轮换：" + escapeHtml(acc.updated || "未知") + "</div>" +
           '      <div class="account-meta-line">签发域：' + escapeHtml(iss) + " ｜ " + escapeHtml(acc.last_message || "待执行") + "</div>" +
           "    </div>" +
           "  </div>" +
           '  <div class="btn-group">' +
-          '    <button type="button" class="btn btn-xs btn-primary" data-acc-run="full" data-acc-id="' + escapeHtml(acc.id) + '">立即签到</button>' +
-          '    <button type="button" class="btn btn-xs btn-secondary" data-acc-refresh="' + escapeHtml(acc.id) + '">立即续期</button>' +
-          '    <button type="button" class="btn btn-xs btn-ghost" data-acc-remark="' + escapeHtml(acc.id) + '" data-cur-remark="' + escapeHtml(acc.remark || "") + '" data-acc-masked="' + escapeHtml(acc.masked_phone) + '">改备注</button>' +
-          '    <button type="button" class="btn btn-xs btn-ghost" data-acc-toggle="' + escapeHtml(acc.id) + '" data-cur-enabled="' + (acc.enabled ? "1" : "0") + '">' +
+          '    <button type="button" class="btn btn-xs btn-primary" data-acc-run="full" data-acc-id="' + escapeHtml(idStr) + '">立即签到</button>' +
+          '    <button type="button" class="btn btn-xs btn-secondary" data-acc-refresh="' + escapeHtml(idStr) + '">立即续期</button>' +
+          '    <button type="button" class="btn btn-xs btn-ghost" data-acc-copy="' + escapeHtml(idStr) + '">复制摘要</button>' +
+          '    <button type="button" class="btn btn-xs btn-ghost" data-acc-remark="' + escapeHtml(idStr) + '" data-cur-remark="' + escapeHtml(acc.remark || "") + '" data-acc-masked="' + escapeHtml(acc.masked_phone) + '">改备注</button>' +
+          '    <button type="button" class="btn btn-xs btn-ghost" data-acc-toggle="' + escapeHtml(idStr) + '" data-cur-enabled="' + (acc.enabled ? "1" : "0") + '">' +
           (acc.enabled ? "暂停" : "启用") + "</button>" +
-          '    <button type="button" class="btn btn-xs btn-danger" data-acc-delete="' + escapeHtml(acc.id) + '" data-acc-masked="' + escapeHtml(acc.masked_phone) + '">删除</button>' +
+          '    <button type="button" class="btn btn-xs btn-danger" data-acc-delete="' + escapeHtml(idStr) + '" data-acc-masked="' + escapeHtml(acc.masked_phone) + '">删除</button>' +
           "  </div>" +
           "</div>"
         );
       })
       .join("");
+  }
+
+  function renderTaskAliasCheatSheet() {
+    const grid = $("task-alias-grid");
+    if (!grid) return;
+    grid.innerHTML = TASK_ALIAS_DEFS.map(([code, desc]) => {
+      return (
+        '<div class="task-alias-item">' +
+        '  <div class="task-alias-info">' +
+        '    <span class="task-alias-code">' + escapeHtml(code) + "</span>" +
+        '    <span class="task-alias-desc">' + escapeHtml(desc) + "</span>" +
+        "  </div>" +
+        '  <div class="task-alias-btns">' +
+        '    <button type="button" class="alias-mini-btn" data-alias-target="opt-tasks" data-alias-code="' + escapeHtml(code) + '" title="追加到白名单">+白</button>' +
+        '    <button type="button" class="alias-mini-btn" data-alias-target="opt-skip-tasks" data-alias-code="' + escapeHtml(code) + '" title="追加到黑名单">+黑</button>' +
+        "  </div>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function appendTaskAliasToInput(inputId, code) {
+    const inp = $(inputId);
+    if (!inp) return;
+    const parts = inp.value
+      .split(/[,\uff0c\u3001\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const exists = parts.some((p) => p.toLowerCase() === code.toLowerCase());
+    if (exists) {
+      showToast("列表中已包含「" + code + "」");
+      return;
+    }
+    parts.push(code);
+    inp.value = parts.join(",");
+    showToast("已加入" + (inputId === "opt-tasks" ? "白名单" : "黑名单") + "：" + code);
   }
 
   // ---------------- 配置页渲染 ----------------
@@ -1133,7 +1524,13 @@
     const len = kwLower.length;
     let out = "";
     let pos = 0;
+    let hits = 0;
+    const maxMarksPerLine = 64;
     while (pos < raw.length) {
+      if (hits >= maxMarksPerLine) {
+        out += escapeHtml(raw.slice(pos));
+        break;
+      }
       const idx = lower.indexOf(kwLower, pos);
       if (idx === -1) {
         out += escapeHtml(raw.slice(pos));
@@ -1144,6 +1541,7 @@
       }
       out += '<mark class="log-hl">' + escapeHtml(raw.slice(idx, idx + len)) + "</mark>";
       pos = idx + len;
+      hits += 1;
     }
     return out;
   }
@@ -1220,6 +1618,14 @@
     const list = $("runs-sidebar-list");
     if (!state.runs.length) {
       state.selectedRunId = null;
+      state.selectedRunWasRunning = false;
+      state.liveLines = [];
+      state.liveOffset = 0;
+      $("btn-log-stop").classList.add("hidden");
+      $("btn-delete-run").classList.add("hidden");
+      $("log-viewer-title").textContent = "暂无执行记录";
+      $("log-viewer-meta").textContent = "在总览页触发一次签到或查询后，即可在此查看实时日志";
+      renderLogConsole(false);
       list.innerHTML = '<div class="muted" style="font-size:12.5px">暂无运行记录。</div>';
       return;
     }
@@ -1264,6 +1670,7 @@
     state.liveOffset = 0;
     state.liveLines = [];
     state.liveStickBottom = true;
+    $("btn-delete-run").classList.add("hidden");
     stopLiveTimer();
     const seq = ++state.liveReqSeq;
 
@@ -1309,6 +1716,7 @@
         $("log-viewer-meta").textContent =
           "模式：" + (MODE_LABEL[m.mode] || m.mode || "") + " ｜ 启动于：" + (m.started_at || "");
         $("btn-log-stop").classList.remove("hidden");
+        $("btn-delete-run").classList.add("hidden");
         if (!state.liveTimer && state.tab === "logs") {
           state.liveTimer = setInterval(() => {
             if (document.hidden || state.tab !== "logs") return;
@@ -1317,6 +1725,7 @@
         }
       } else {
         $("btn-log-stop").classList.add("hidden");
+        $("btn-delete-run").classList.remove("hidden");
         stopLiveTimer();
         const run = res.run || {};
         const sm = STATUS_META[run.status] || [run.status || "已结束", "badge-muted"];
@@ -1502,12 +1911,13 @@
 
     // 统一确认弹窗提交
     $("btn-confirm-ok").onclick = async () => {
+      if (state.modalBusy) return;
       const cb = state.confirmCallback;
       if (!cb) {
         closeModal("modal-confirm");
         return;
       }
-      state.modalBusy = true;
+      setModalBusy(true);
       const okBtn = $("btn-confirm-ok");
       const cancelBtn = $("btn-confirm-cancel");
       cancelBtn.disabled = true;
@@ -1515,10 +1925,10 @@
         await withBusyButton(okBtn, "处理中...", async () => {
           await cb();
         });
-        state.modalBusy = false;
+        setModalBusy(false);
         closeModal("modal-confirm", true);
       } catch (e) {
-        state.modalBusy = false;
+        setModalBusy(false);
         showToast(e.message, true);
       } finally {
         cancelBtn.disabled = false;
@@ -1528,6 +1938,7 @@
     // 统一修改备注弹窗交互
     $("remark-input").addEventListener("input", updateRemarkCounter);
     $("btn-remark-clear").onclick = () => {
+      if (state.modalBusy) return;
       const inp = $("remark-input");
       inp.value = "";
       updateRemarkCounter();
@@ -1535,11 +1946,11 @@
     };
     $("remark-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      if (!state.remarkTargetId) return;
+      if (state.modalBusy || !state.remarkTargetId) return;
       const fb = $("remark-feedback");
       fb.classList.add("hidden");
       const newRemark = $("remark-input").value.trim();
-      state.modalBusy = true;
+      setModalBusy(true);
       try {
         await withBusyButton($("btn-remark-submit"), "保存中...", async () => {
           await api("/api/accounts/" + encodeURIComponent(state.remarkTargetId), {
@@ -1547,12 +1958,12 @@
             body: { remark: newRemark },
           });
         });
-        state.modalBusy = false;
+        setModalBusy(false);
         closeModal("modal-remark", true);
         showToast(newRemark ? "账号备注已更新" : "账号备注已清除");
         await loadOverview(false);
       } catch (e) {
-        state.modalBusy = false;
+        setModalBusy(false);
         fb.className = "alert alert-danger";
         fb.textContent = e.message;
         fb.classList.remove("hidden");
@@ -1574,6 +1985,120 @@
     };
     $("btn-goto-logs").onclick = () => switchTab("logs");
     $("btn-reload-runs").onclick = () => loadRunsList(false).catch((e) => showToast(e.message, true));
+
+    // 近 7 天趋势柱图悬停/点击明细交互
+    const trendChart = $("overview-trend-chart");
+    if (trendChart) {
+      const showDay = (target) => {
+        const col = target && target.closest ? target.closest("[data-trend-idx]") : null;
+        if (!col) return;
+        const idx = Number(col.dataset.trendIdx);
+        const item = state.trendItems[idx];
+        if (!item) return;
+        trendChart.querySelectorAll(".trend-col").forEach((c) => c.classList.toggle("active", c === col));
+        const detailEl = $("trend-hover-detail");
+        if (detailEl) detailEl.textContent = formatTrendDayDetail(item);
+      };
+      trendChart.addEventListener("mouseover", (ev) => showDay(ev.target));
+      trendChart.addEventListener("focusin", (ev) => showDay(ev.target));
+      trendChart.addEventListener("click", (ev) => showDay(ev.target));
+    }
+
+    // 账号排序与批量启停交互
+    $("account-sort-select").addEventListener("change", (ev) => {
+      state.accountSort = ev.target.value || "priority";
+      renderAccountsManage((state.overview && state.overview.accounts) || []);
+    });
+    $("acc-select-all").addEventListener("change", (ev) => {
+      const checked = Boolean(ev.target.checked);
+      document.querySelectorAll("#accounts-manage-list [data-acc-select]").forEach((cb) => {
+        const id = String(cb.dataset.accSelect || "");
+        if (!id) return;
+        cb.checked = checked;
+        if (checked) state.selectedAccountIds.add(id);
+        else state.selectedAccountIds.delete(id);
+      });
+      const visibleIds = Array.from(document.querySelectorAll("#accounts-manage-list [data-acc-select]")).map(
+        (cb) => String(cb.dataset.accSelect || "")
+      );
+      updateBatchBar(visibleIds);
+    });
+    $("accounts-manage-list").addEventListener("change", (ev) => {
+      const cb = ev.target.closest("[data-acc-select]");
+      if (!cb) return;
+      const id = String(cb.dataset.accSelect || "");
+      if (!id) return;
+      if (cb.checked) state.selectedAccountIds.add(id);
+      else state.selectedAccountIds.delete(id);
+      const visibleIds = Array.from(document.querySelectorAll("#accounts-manage-list [data-acc-select]")).map(
+        (el) => String(el.dataset.accSelect || "")
+      );
+      updateBatchBar(visibleIds);
+    });
+    $("btn-batch-clear").onclick = () => {
+      state.selectedAccountIds.clear();
+      renderAccountsManage((state.overview && state.overview.accounts) || []);
+    };
+
+    const runBatchToggle = async (targetEnabled, btn) => {
+      if (state.batchBusy) return;
+      const allAccounts = (state.overview && state.overview.accounts) || [];
+      const targets = allAccounts.filter(
+        (a) => state.selectedAccountIds.has(String(a.id)) && Boolean(a.enabled) !== targetEnabled
+      );
+      if (!targets.length) {
+        showToast(targetEnabled ? "所选账号均已处于启用状态" : "所选账号均已处于暂停状态");
+        return;
+      }
+      const otherBtn = targetEnabled ? $("btn-batch-pause") : $("btn-batch-enable");
+      const clearBtn = $("btn-batch-clear");
+      const checkAll = $("acc-select-all");
+      let okCnt = 0;
+      let failCnt = 0;
+      let authExpired = false;
+      try {
+        await withBusyButton(btn, targetEnabled ? "批量启用中..." : "批量暂停中...", async () => {
+          state.batchBusy = true;
+          if (otherBtn) otherBtn.disabled = true;
+          if (clearBtn) clearBtn.disabled = true;
+          if (checkAll) checkAll.disabled = true;
+          document.querySelectorAll("#accounts-manage-list [data-acc-select]").forEach((el) => {
+            el.disabled = true;
+          });
+          for (let i = 0; i < targets.length; i++) {
+            try {
+              await api("/api/accounts/" + encodeURIComponent(targets[i].id), {
+                method: "PATCH",
+                body: { enabled: targetEnabled },
+              });
+              okCnt += 1;
+            } catch (e) {
+              if (e && e.status === 401) {
+                authExpired = true;
+                break;
+              }
+              failCnt += 1;
+            }
+          }
+        });
+        if (authExpired) return;
+        state.selectedAccountIds.clear();
+        if (failCnt > 0) {
+          showToast("已完成 " + okCnt + " 个账号，失败 " + failCnt + " 个", true);
+        } else {
+          showToast((targetEnabled ? "已批量启用 " : "已批量暂停 ") + okCnt + " 个账号");
+        }
+        await loadOverview(false);
+      } finally {
+        state.batchBusy = false;
+        if (clearBtn) clearBtn.disabled = false;
+        if (!authExpired) {
+          renderAccountsManage((state.overview && state.overview.accounts) || []);
+        }
+      }
+    };
+    $("btn-batch-enable").onclick = () => runBatchToggle(true, $("btn-batch-enable"));
+    $("btn-batch-pause").onclick = () => runBatchToggle(false, $("btn-batch-pause"));
 
     // 令牌到期预警横幅快捷按钮
     $("btn-expiry-refresh-all").onclick = () => triggerRun("refresh", "", $("btn-expiry-refresh-all"));
@@ -1701,9 +2226,17 @@
     });
     $("log-search-input").addEventListener("input", (ev) => {
       state.logSearch = ev.target.value || "";
-      renderLogConsole(false);
+      if (state.logSearchDebounce) clearTimeout(state.logSearchDebounce);
+      state.logSearchDebounce = setTimeout(() => {
+        state.logSearchDebounce = null;
+        renderLogConsole(false);
+      }, 100);
     });
     $("btn-clear-log-search").onclick = () => {
+      if (state.logSearchDebounce) {
+        clearTimeout(state.logSearchDebounce);
+        state.logSearchDebounce = null;
+      }
       state.logSearch = "";
       $("log-search-input").value = "";
       renderLogConsole(false);
@@ -1729,18 +2262,19 @@
       if (inp) inp.value = "";
     });
 
-    // 短信发码与登录
+    // 短信发码与登录（先清洗空格、横杠及 +86/0086/86 前缀，与后端 normalize_phone 对齐）
     $("btn-send-sms").onclick = async () => {
-      const phone = $("sms-phone").value.trim();
+      const phone = normalizeCnPhone($("sms-phone").value);
       const fb = $("sms-feedback");
       fb.classList.add("hidden");
       if (!/^1[3-9]\d{9}$/.test(phone)) {
         fb.className = "alert alert-danger";
-        fb.textContent = "请输入有效的 11 位中国大陆手机号";
+        fb.textContent = "请输入有效的 11 位中国大陆手机号（可带 +86 前缀）";
         fb.classList.remove("hidden");
         $("sms-phone").focus();
         return;
       }
+      $("sms-phone").value = phone;
       $("btn-send-sms").disabled = true;
       $("btn-send-sms").textContent = "发送中...";
       try {
@@ -1763,16 +2297,17 @@
       ev.preventDefault();
       const fb = $("sms-feedback");
       const btn = $("btn-sms-submit");
-      const phone = $("sms-phone").value.trim();
+      const phone = normalizeCnPhone($("sms-phone").value);
       const code = $("sms-code").value.trim();
       fb.classList.add("hidden");
       if (!/^1[3-9]\d{9}$/.test(phone)) {
         fb.className = "alert alert-danger";
-        fb.textContent = "请输入有效的 11 位中国大陆手机号";
+        fb.textContent = "请输入有效的 11 位中国大陆手机号（可带 +86 前缀）";
         fb.classList.remove("hidden");
         $("sms-phone").focus();
         return;
       }
+      $("sms-phone").value = phone;
       if (!code) {
         fb.className = "alert alert-danger";
         fb.textContent = "请输入收到的短信验证码";
@@ -1780,7 +2315,7 @@
         $("sms-code").focus();
         return;
       }
-      state.modalBusy = true;
+      setModalBusy(true);
       try {
         await withBusyButton(btn, "登录校验中...", async () => {
           const res = await api("/api/accounts/sms/login", {
@@ -1795,11 +2330,11 @@
           showToast(res.message || "账号已保存");
           $("sms-code").value = "";
         });
-        state.modalBusy = false;
+        setModalBusy(false);
         closeModal("modal-sms", true);
         await loadOverview(false);
       } catch (e) {
-        state.modalBusy = false;
+        setModalBusy(false);
         fb.className = "alert alert-danger";
         fb.textContent = e.message;
         fb.classList.remove("hidden");
@@ -1822,7 +2357,7 @@
         $("import-raw").focus();
         return;
       }
-      state.modalBusy = true;
+      setModalBusy(true);
       try {
         await withBusyButton($("btn-import-submit"), "校验导入中...", async () => {
           const res = await api("/api/accounts/import", {
@@ -1836,11 +2371,11 @@
           $("import-raw").value = "";
           $("import-remark").value = "";
         });
-        state.modalBusy = false;
+        setModalBusy(false);
         closeModal("modal-import", true);
         await loadOverview(false);
       } catch (e) {
-        state.modalBusy = false;
+        setModalBusy(false);
         fb.className = "alert alert-danger";
         fb.textContent = e.message;
         fb.classList.remove("hidden");
@@ -1902,6 +2437,25 @@
         });
         return;
       }
+      if (btn.dataset.aliasTarget && btn.dataset.aliasCode) {
+        appendTaskAliasToInput(btn.dataset.aliasTarget, btn.dataset.aliasCode);
+        return;
+      }
+      if (btn.dataset.accCopy) {
+        const accList = (state.overview && state.overview.accounts) || [];
+        const targetAcc = accList.find((a) => String(a.id) === String(btn.dataset.accCopy));
+        if (!targetAcc) {
+          showToast("未找到该账号信息", true);
+          return;
+        }
+        try {
+          await copyTextSafe(buildMaskedAccountSummary(targetAcc));
+          showToast("已复制脱敏账号状态摘要（不含任何令牌原文）");
+        } catch (_) {
+          showToast("浏览器限制了剪贴板权限，请检查环境", true);
+        }
+        return;
+      }
       if (btn.dataset.accRemark) {
         openRemarkModal(btn.dataset.accRemark, btn.dataset.accMasked || "", btn.dataset.curRemark || "");
         return;
@@ -1924,7 +2478,7 @@
       }
     });
 
-    // 定时计划保存
+    // 定时计划保存与恢复推荐三档
     $("btn-add-schedule").onclick = () => {
       const count = document.querySelectorAll("#schedule-rows .schedule-row").length;
       if (count >= MAX_SCHEDULES) {
@@ -1933,6 +2487,29 @@
       }
       appendScheduleRow({ name: "自定义节点", time: "09:00", mode: "full", enabled: true });
       refreshSchedulePreview();
+    };
+
+    $("btn-reset-recommended-schedules").onclick = () => {
+      const applyRecommended = () => {
+        $("scheduler-enabled").checked = true;
+        renderSchedulerForm({ enabled: true, schedules: RECOMMENDED_SCHEDULES });
+        showToast("已载入推荐三档（07:00 / 12:00 / 23:30），点击「保存定时计划」后生效");
+      };
+      const curCount = document.querySelectorAll("#schedule-rows .schedule-row").length;
+      if (!curCount) {
+        applyRecommended();
+        return;
+      }
+      openConfirmModal({
+        title: "恢复推荐定时三档",
+        desc: "将当前编辑区的定时节点替换为推荐三档（07:00 早间签到、12:00 午间补漏、23:30 夜猫子窗口）吗？",
+        extra: "该操作仅更新当前表单草稿，需点击「保存定时计划」才会正式写入服务器配置。",
+        confirmText: "载入推荐三档",
+        tone: "info",
+        onConfirm: async () => {
+          applyRecommended();
+        },
+      });
     };
 
     $("btn-save-scheduler").onclick = async () => {
@@ -2125,6 +2702,102 @@
       });
     });
 
+    // 导出脱敏日志（纯前端 Blob 下载，零外链且离线可用）
+    $("btn-export-log").onclick = () => {
+      if (!state.selectedRunId || !state.liveLines.length) {
+        showToast("当前没有可导出的日志内容", true);
+        return;
+      }
+      try {
+        const header = [
+          "# WorkBuddy 自动签到管理面板 · 脱敏运行日志导出",
+          "# 任务编号：#" + state.selectedRunId,
+          "# 导出时间（北京时间）：" + getBeijingDateKey(0).date + " " + getBeijingDateParts().text,
+          "# 总行数：" + state.liveLines.length,
+          "------------------------------------------------------------",
+          "",
+        ].join("\n");
+        const content = header + state.liveLines.join("\n") + "\n";
+        const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "workbuddy-run-" + state.selectedRunId + "-" + getBeijingDateKey(0).date.replace(/-/g, "") + ".txt";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast("已导出脱敏日志（共 " + state.liveLines.length + " 行）");
+      } catch (_) {
+        showToast("导出日志文件失败，请改用「复制全文」", true);
+      }
+    };
+
+    // 删除单条已完成执行记录（兼容后端新接口，老版本优雅降级提示）
+    $("btn-delete-run").onclick = () => {
+      if (!state.selectedRunId) return;
+      if (state.selectedRunWasRunning) {
+        showToast("运行中的任务不可删除，请先中止或等待结束", true);
+        return;
+      }
+      const delId = state.selectedRunId;
+      openConfirmModal({
+        title: "删除执行日志记录",
+        desc: "确认永久删除任务 #" + delId + " 的运行记录与日志正文吗？",
+        extra: "删除后不可恢复；该操作不影响账号保险库与已同步的积分资产。",
+        confirmText: "确认删除",
+        danger: true,
+        onConfirm: async () => {
+          try {
+            const res = await api("/api/runs/" + encodeURIComponent(delId), { method: "DELETE" });
+            showToast(res.message || "已删除任务 #" + delId);
+            state.selectedRunId = null;
+            state.liveLines = [];
+            state.liveOffset = 0;
+            await loadRunsList(false);
+            loadOverview(true).catch(() => {});
+          } catch (e) {
+            if (e.status === 405) {
+              throw new Error("当前服务端版本暂不支持删除单条运行记录");
+            }
+            throw e;
+          }
+        },
+      });
+    };
+
+    // 清空已完成历史日志
+    $("btn-clear-runs").onclick = () => {
+      const completedCount = state.runs.filter((r) => r.status !== "running").length;
+      if (!completedCount) {
+        showToast("当前没有可清空的已完成历史记录");
+        return;
+      }
+      openConfirmModal({
+        title: "清空已完成的历史日志",
+        desc: "确认清空全部已结束的运行历史与日志正文吗？",
+        extra: "正在运行中的任务会被保留；账号数据、定时计划与推送配置均不受影响。",
+        confirmText: "确认清空历史",
+        danger: true,
+        onConfirm: async () => {
+          try {
+            const res = await api("/api/runs/clear", { method: "POST", body: {} });
+            showToast(res.message || "已完成历史日志已清空");
+            state.selectedRunId = null;
+            state.liveLines = [];
+            state.liveOffset = 0;
+            await loadRunsList(false);
+            loadOverview(true).catch(() => {});
+          } catch (e) {
+            if (e.status === 404 || e.status === 405) {
+              throw new Error("当前服务端版本暂不支持一键清空历史记录");
+            }
+            throw e;
+          }
+        },
+      });
+    };
+
     // 复制全文日志（含纯 HTTP 降级支持）
     $("btn-copy-log").onclick = async () => {
       const text = state.liveLines.join("\n");
@@ -2143,6 +2816,7 @@
 
   async function boot() {
     initTheme();
+    renderTaskAliasCheatSheet();
     bindEvents();
     try {
       const st = await api("/api/auth/status");

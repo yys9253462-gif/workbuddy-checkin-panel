@@ -5,6 +5,7 @@ import base64
 import datetime
 import gc
 import json
+import os
 import socket
 import sys
 import threading
@@ -21,7 +22,15 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from panel.auth import AuthManager
-from panel.login_client import login_with_sms, send_sms_code, verify_and_refresh_token
+from panel.login_client import (
+    LOGIN_URL,
+    REFRESH_URL,
+    SEND_SMS_URL,
+    login_with_sms,
+    normalize_phone,
+    send_sms_code,
+    verify_and_refresh_token,
+)
 from panel.runner import (
     MAX_LIVE_LINES,
     RunManager,
@@ -34,7 +43,9 @@ from panel.server import PanelApp, create_server
 from panel.storage import (
     PanelStore,
     TZ_SHANGHAI,
+    _atomic_write_json,
     inspect_token_meta,
+    now_shanghai,
     parse_credential_lines,
     validate_credential_pair,
 )
@@ -1013,6 +1024,380 @@ def test_http_security_boundaries_and_malformed_requests(tmp_path):
 
             r_empty_del = sess.delete(f"{base}/api/accounts/", headers=hdr, timeout=5)
             assert r_empty_del.status_code == 400
+    finally:
+        server.shutdown()
+        app.runner.shutdown(timeout=5.0)
+        server.server_close()
+
+
+# ---------------- 9. 第二轮深度对齐、并发边界与新增实用接口回归测试 ----------------
+
+
+def test_login_client_aligns_with_upstream_urls_and_normalizes_plus86():
+    """回归核验：登录与刷新地址须与 engine/workbuddy_login.py 完全一致，并自动清洗 +86 前缀。"""
+    assert SEND_SMS_URL == "https://www.workbuddy.cn/v2/plugin/login/send-sms"
+    assert LOGIN_URL == "https://www.workbuddy.cn/v2/plugin/login/token"
+    assert REFRESH_URL == "https://copilot.tencent.com/v2/plugin/auth/token/refresh"
+
+    assert normalize_phone("+86 138-0000-0001") == "13800000001"
+    assert normalize_phone("008613800000001") == "13800000001"
+    assert normalize_phone("86 13800000001") == "13800000001"
+    assert normalize_phone("13800000001") == "13800000001"
+
+    captured = []
+
+    def _fake_post(_self, url, json=None, **_kwargs):
+        captured.append((url, json))
+        resp = MagicMock()
+        resp.status_code = 200
+        if url == SEND_SMS_URL:
+            resp.json.return_value = {"code": 0, "data": {"expires_in": 300}}
+        else:
+            at = make_fake_jwt(typ="Bearer", user="13800000001", tag="sms_ok")
+            rt = make_fake_jwt(typ="Offline", user="13800000001", tag="sms_ok")
+            resp.json.return_value = {"code": 0, "data": {"accessToken": at, "refreshToken": rt}}
+        return resp
+
+    with patch("panel.login_client.requests.Session.post", new=_fake_post):
+        r_sms = send_sms_code("+86 138-0000-0001")
+        r_log = login_with_sms("+8613800000001", "123456")
+
+    assert r_sms["ok"] is True
+    assert r_log["ok"] is True and r_log["phone"] == "13800000001"
+    assert captured[0] == (SEND_SMS_URL, {"phone": "13800000001"})
+    assert captured[1] == (LOGIN_URL, {"login_method": "phone", "phone": "13800000001", "sms_code": "123456"})
+
+
+def test_runner_subprocess_env_and_cli_strict_alignment(tmp_path, monkeypatch):
+    """核验传递给引擎的全部命令行参数与环境变量与 engine/workbuddy_daily.py 100% 一致且清理外部污染。"""
+    store = PanelStore(str(tmp_path / "data"))
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    (engine_dir / "workbuddy_daily.py").write_text("print('ok')\n", encoding="utf-8")
+
+    # 模拟宿主遗留污染变量
+    for dirty in (
+        "WORKBUDDY_REFRESH_TOKEN",
+        "WORKBUDDY_ACCESS_TOKEN",
+        "WORKBUDDY_ONLY_TASKS",
+        "WORKBUDDY_ACTIVITY_STATE",
+        "WORKBUDDY_BENEFIT_STATE",
+        "WORKBUDDY_SIGN_RETRY",
+        "WORKBUDDY_MAKEUP_MAX_PER_RUN",
+    ):
+        monkeypatch.setenv(dirty, "DIRTY_HOST_VAL")
+
+    store.update_task_options(
+        {
+            "tasks": "checkin,travel",
+            "skip_tasks": "lottery",
+            "mp_gap": 20,
+            "action_gap": 2.0,
+            "makeup_max_per_run": 0,
+            "no_desktop": True,
+            "activity_chat_fallback": False,
+            "activity_force_chat": True,
+            "run_timeout_minutes": 15,
+            "keep_runs": 50,
+        }
+    )
+    runner = RunManager(store, str(engine_dir))
+    cmd, env, timeout_sec, _ = runner._build_subprocess_cmd_and_env("full")
+
+    assert "--no-desktop" in cmd
+    assert "--activity-force-chat" in cmd
+    assert "--gap" in cmd and "2.0" in cmd
+    assert timeout_sec == 900
+    for stripped in (
+        "WORKBUDDY_REFRESH_TOKEN",
+        "WORKBUDDY_ACCESS_TOKEN",
+        "WORKBUDDY_ONLY_TASKS",
+        "WORKBUDDY_ACTIVITY_STATE",
+        "WORKBUDDY_BENEFIT_STATE",
+        "WORKBUDDY_SIGN_RETRY",
+        "WORKBUDDY_MAKEUP_MAX_PER_RUN",
+    ):
+        assert stripped not in env
+    assert env["WORKBUDDY_STATE_DIR"] == str(store.state_dir)
+    assert env["WORKBUDDY_TASKS"] == "checkin,travel"
+    assert env["WORKBUDDY_SKIP_TASKS"] == "lottery"
+    assert env["WORKBUDDY_MP_GAP"] == "20"
+    assert env["WORKBUDDY_ACTIVITY_CHAT_FALLBACK"] == "0"
+    assert env["WORKBUDDY_ACTIVITY_FORCE_CHAT"] == "1"
+
+    # 若配置了正数补签上限，应透传至引擎
+    store.update_task_options({"makeup_max_per_run": 3})
+    _, env2, _, _ = runner._build_subprocess_cmd_and_env("full")
+    assert env2["WORKBUDDY_MAKEUP_MAX_PER_RUN"] == "3"
+
+
+def test_runner_upstream_rate_limit_403_corrupt_html_and_lock_release(tmp_path):
+    """核验 GitHub 403 限流、损坏 HTML 响应与异常中断下锁必释放、原文件不受损且无 pycache 污染。"""
+    store = PanelStore(str(tmp_path / "data"))
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    orig_code = '# -*- coding: utf-8 -*-\n"""全能签到脚本 v3.55"""\nprint("orig")\n'
+    (engine_dir / "workbuddy_daily.py").write_text(orig_code, encoding="utf-8")
+    runner = RunManager(store, str(engine_dir))
+
+    # 1. 403 限流应返回中文限流提示并释放锁
+    rate_resp = MagicMock()
+    rate_resp.status_code = 403
+    rate_resp.headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 180)}
+    rate_resp.json.return_value = {"message": "API rate limit exceeded"}
+    with patch("panel.runner.requests.Session.get", return_value=rate_resp):
+        chk = runner.check_upstream_update()
+        upd = runner.update_upstream_engine()
+    assert chk["ok"] is False and "403" in chk["message"] and "限流" in chk["message"]
+    assert upd["ok"] is False and "限流" in upd["message"]
+    assert runner._updating_engine is False
+
+    # 2. 内容接口返回 HTML 错误页时必须拒绝替换并释放锁
+    def _fake_html_get(_self, url, **_kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/commits/main"):
+            resp.headers = {"Content-Type": "application/json"}
+            resp.json.return_value = {"sha": "1234567890abcdef", "commit": {"message": "ok"}}
+        elif url.endswith("/releases/latest"):
+            resp.headers = {"Content-Type": "application/json"}
+            resp.json.return_value = {"tag_name": "v3.56"}
+        else:
+            resp.headers = {"Content-Type": "text/html; charset=utf-8"}
+            resp.text = "<html>502 Bad Gateway</html>" * 2000
+        return resp
+
+    with patch("panel.runner.requests.Session.get", new=_fake_html_get):
+        upd_html = runner.update_upstream_engine()
+    assert upd_html["ok"] is False and "网页错误内容" in upd_html["message"]
+    assert (engine_dir / "workbuddy_daily.py").read_text(encoding="utf-8") == orig_code
+    assert runner._updating_engine is False
+
+    # 3. 成功更新后不在 engine/__pycache__ 留下垃圾 .pyc
+    def _fake_ok_get(_self, url, **_kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/commits/main"):
+            resp.headers = {"Content-Type": "application/json"}
+            resp.json.return_value = {"sha": "abcdef1234567890", "commit": {"message": "release v3.56"}}
+        elif url.endswith("/releases/latest"):
+            resp.headers = {"Content-Type": "application/json"}
+            resp.json.return_value = {"tag_name": "v3.56"}
+        else:
+            resp.headers = {"Content-Type": "text/plain; charset=utf-8"}
+            resp.text = (
+                '# -*- coding: utf-8 -*-\n"""全能签到脚本 v3.56"""\n'
+                + ("# padding line\n" * 1800)
+                + "def auto_refresh():\n    pass\ndef main():\n    pass\n"
+            )
+        return resp
+
+    with patch("panel.runner.requests.Session.get", new=_fake_ok_get):
+        upd_ok = runner.update_upstream_engine()
+    assert upd_ok["ok"] is True
+    assert upd_ok["engine"]["script_version"] == "v3.56"
+    assert not (engine_dir / "__pycache__").exists()
+    assert runner._updating_engine is False
+
+
+def test_atomic_write_json_retries_transient_permission_error(tmp_path):
+    """验证 Windows/Linux 瞬时文件占用（PermissionError）时 _atomic_write_json 会重试并最终成功。"""
+    target = tmp_path / "config.json"
+    real_replace = os.replace
+    attempts = {"n": 0}
+
+    def _flaky_replace(src, dst):
+        attempts["n"] += 1
+        if attempts["n"] <= 2:
+            raise PermissionError(13, "模拟文件短暂被占用")
+        return real_replace(src, dst)
+
+    with patch("panel.storage.os.replace", side_effect=_flaky_replace):
+        _atomic_write_json(target, {"ok": True, "retry_count": 2})
+
+    assert attempts["n"] == 3
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True, "retry_count": 2}
+    # 确认没有遗留临时文件
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+
+def test_runner_concurrent_start_and_immediate_stop_race(tmp_path):
+    """验证并发启动严格互斥（1 个 202 + 其余 409）与刚启动即连续中止的竞态与定时器清理。"""
+    store = PanelStore(str(tmp_path / "data"))
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    (engine_dir / "workbuddy_daily.py").write_text(
+        "import time\nprint('boot', flush=True)\ntime.sleep(20)\n",
+        encoding="utf-8",
+    )
+    at = make_fake_jwt(typ="Bearer", user="13800000001")
+    rt = make_fake_jwt(typ="Offline", user="13800000001")
+    store.upsert_account("13800000001", at, rt)
+    runner = RunManager(store, str(engine_dir))
+
+    barrier = threading.Barrier(5)
+    codes = []
+    lock = threading.Lock()
+
+    def _try_start():
+        barrier.wait()
+        _, _, code = runner.start_run(mode="full")
+        with lock:
+            codes.append(code)
+
+    threads = [threading.Thread(target=_try_start) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert codes.count(202) == 1
+    assert codes.count(409) == 4
+
+    # 立刻连续触发两次中止（覆盖子进程刚启动瞬间的窗口与幂等性）
+    ok1, _, sc1 = runner.stop_current_run()
+    ok2, _, sc2 = runner.stop_current_run()
+    assert ok1 and sc1 == 200
+    assert ok2 and sc2 == 200
+
+    runner.shutdown(timeout=5.0)
+    assert runner.get_active_state()["running"] is False
+    assert runner._cancel_kill_timer is None
+
+
+def test_sqlite_expired_session_and_old_attempt_cleanup(tmp_path):
+    """验证过期会话惰性删除与周期性清理旧登录尝试记录，同时保留有效会话。"""
+    store = PanelStore(str(tmp_path / "data"))
+    now_ts = int(time.time())
+    with store._connect() as conn:
+        conn.execute(
+            "INSERT INTO sessions(token_hash, created_at, expires_at, client_ip, user_agent) VALUES (?, ?, ?, ?, ?)",
+            ("expired-hash", now_ts - 7200, now_ts - 60, "127.0.0.1", "pytest"),
+        )
+        conn.execute(
+            "INSERT INTO sessions(token_hash, created_at, expires_at, client_ip, user_agent) VALUES (?, ?, ?, ?, ?)",
+            ("valid-hash", now_ts, now_ts + 3600, "127.0.0.1", "pytest"),
+        )
+        conn.execute(
+            "INSERT INTO login_attempts(client_ip, attempted_at, success) VALUES (?, ?, 0)",
+            ("127.0.0.1", now_ts - 172800),
+        )
+
+    # verify_session 命中过期会话应返回 False 并顺手删掉该行
+    assert store.verify_session("expired-hash") is False
+    assert store.verify_session("valid-hash") is True
+
+    del_sess, del_att = store.prune_expired_records(force=True)
+    assert del_sess == 0  # 已由 verify_session 清理
+    assert del_att == 1
+    assert store.verify_session("valid-hash") is True
+
+
+def test_http_second_round_endpoints_export_delete_clear_trend_and_diagnostics(tmp_path):
+    """真实 HTTP 端到端验证：导出日志、删除/清空运行记录（409 保护运行中）、7 天趋势与脱敏系统体检。"""
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    (engine_dir / "workbuddy_daily.py").write_text(
+        '# -*- coding: utf-8 -*-\n"""全能签到脚本 v3.55"""\nimport time\nprint("slow running", flush=True)\ntime.sleep(30)\n',
+        encoding="utf-8",
+    )
+
+    app = PanelApp(data_dir=str(tmp_path / "data"), engine_dir=str(engine_dir))
+    app.auth.set_password("Round2Pass_2026!")
+
+    # 写入测试账号与明显假通知密钥，用于强断言脱敏接口零泄露
+    fake_phone = "13800000099"
+    fake_at = make_fake_jwt(typ="Bearer", user=fake_phone, tag="r2_diag_at")
+    fake_rt = make_fake_jwt(typ="Offline", user=fake_phone, tag="r2_diag_rt")
+    fake_pp = "FAKE-PUSHPLUS-SECRET-999999"
+    app.store.upsert_account(fake_phone, fake_at, fake_rt, remark="二轮测试号", enabled=True)
+    app.store.update_notify_config({"policy": "fail", "pushplus_token": fake_pp})
+
+    # 预置今日与昨日的已完成历史记录
+    today_dt = now_shanghai()
+    yday_str = (today_dt - datetime.timedelta(days=1)).strftime("%Y-%m-%d 08:00:00")
+    r_id1 = app.store.create_run("manual", "full", "", 1)
+    app.store.finish_run(r_id1, "success", 3.2, 0, 1, 0, {"status": "success"}, f"正常日志 行1\n泄露测试={fake_pp}")
+    r_id2 = app.store.create_run("schedule", "full", "", 1)
+    app.store.finish_run(r_id2, "failed", 1.5, 1, 0, 1, {"status": "failed"}, "失败日志 行2")
+    with app.store._connect() as conn:
+        conn.execute("UPDATE runs SET started_at=? WHERE id=?", (yday_str, r_id2))
+
+    server = create_server(app, "127.0.0.1", 0)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        with requests.Session() as sess:
+            sess.trust_env = False
+            assert sess.post(f"{base}/api/auth/login", json={"password": "Round2Pass_2026!"}, timeout=5).status_code == 200
+            hdr = {"X-Requested-With": "fetch"}
+
+            # 1. 启动一条运行中慢任务
+            r_start = sess.post(f"{base}/api/runs/start", headers=hdr, json={"mode": "full"}, timeout=5)
+            assert r_start.status_code == 202
+            active_id = r_start.json()["run_id"]
+
+            # 2. /api/overview 新增 daily_trend（固定 7 天）与 disk_usage_kb
+            r_ov = sess.get(f"{base}/api/overview", timeout=5)
+            assert r_ov.status_code == 200
+            ov = r_ov.json()
+            assert isinstance(ov["disk_usage_kb"], (int, float)) and ov["disk_usage_kb"] > 0
+            assert len(ov["daily_trend"]) == 7
+            assert ov["daily_trend"][-1]["success"] == 1
+            assert ov["daily_trend"][-2]["failed"] == 1
+
+            # 3. GET /api/runs/<id>/export 返回纯文本附件且彻底脱敏（含二次遮蔽通知密钥）
+            r_exp = sess.get(f"{base}/api/runs/{r_id1}/export", timeout=5)
+            assert r_exp.status_code == 200
+            assert "text/plain" in r_exp.headers.get("Content-Type", "")
+            assert f'filename="workbuddy-run-{r_id1}.log"' in r_exp.headers.get("Content-Disposition", "")
+            assert b"\r" not in r_exp.content
+            assert "正常日志 行1" in r_exp.text
+            assert fake_pp not in r_exp.text
+            assert "<密钥已脱敏>" in r_exp.text
+            assert sess.get(f"{base}/api/runs/999999/export", timeout=5).status_code == 404
+
+            # 4. 严禁删除运行中记录（DELETE 返回 409）
+            r_del_running = sess.delete(f"{base}/api/runs/{active_id}", headers=hdr, timeout=5)
+            assert r_del_running.status_code == 409
+
+            # 5. 删除单条已完成记录成功返回 200，重复删返回 404
+            r_del_ok = sess.delete(f"{base}/api/runs/{r_id1}", headers=hdr, timeout=5)
+            assert r_del_ok.status_code == 200 and r_del_ok.json()["deleted"] == 1
+            assert sess.delete(f"{base}/api/runs/{r_id1}", headers=hdr, timeout=5).status_code == 404
+
+            # 6. POST /api/runs/clear 清空剩余已完成记录（r_id2）且严格保护运行中记录（active_id）
+            r_clr = sess.post(f"{base}/api/runs/clear", headers=hdr, json={}, timeout=5)
+            assert r_clr.status_code == 200
+            clr_data = r_clr.json()
+            assert clr_data["deleted"] == 1 and clr_data["kept_running"] == 1
+            # 此时仅剩运行中记录，再次清空必须返回 409 拒绝
+            r_clr_again = sess.post(f"{base}/api/runs/clear", headers=hdr, json={}, timeout=5)
+            assert r_clr_again.status_code == 409
+
+            # 7. 中止慢任务后校验 GET /api/diagnostics 脱敏完整性
+            assert sess.post(f"{base}/api/runs/stop", headers=hdr, json={}, timeout=5).status_code == 200
+            app.runner.shutdown(timeout=5.0)
+
+            r_diag = sess.get(f"{base}/api/diagnostics", timeout=5)
+            assert r_diag.status_code == 200
+            diag = r_diag.json()
+            assert diag["ok"] is True
+            assert diag["service"]["name"] == "workbuddy-checkin-panel"
+            assert diag["storage"]["db_integrity"] == "ok"
+            assert diag["storage"]["disk_usage_kb"] > 0
+            assert diag["accounts"]["total"] == 1
+            assert diag["accounts"]["health_distribution"]["healthy"] == 1
+            assert diag["notify"]["configured_channels"] == ["pushplus"]
+            assert len(diag["runs_7d"]["daily_trend"]) == 7
+
+            # 强断言：体检响应绝不含任何令牌、明文手机号、通知密钥或密码哈希
+            raw_diag_text = json.dumps(diag, ensure_ascii=False)
+            for forbidden in (fake_phone, fake_at, fake_rt, fake_pp, "r2_diag_at", "password_hash", "password_salt"):
+                assert forbidden not in raw_diag_text
     finally:
         server.shutdown()
         app.runner.shutdown(timeout=5.0)
