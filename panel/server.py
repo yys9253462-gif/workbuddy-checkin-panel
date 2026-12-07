@@ -19,9 +19,16 @@ from .auth import AuthManager, verify_password
 from .login_client import login_with_sms, send_sms_code, verify_and_refresh_token
 from .runner import RunManager, send_direct_test_notification
 from .scheduler import ScheduleManager
-from .storage import PanelStore, now_str, parse_credential_lines
+from .storage import (
+    CREDENTIAL_EXPORT_FORMATS,
+    PanelStore,
+    inspect_token_meta,
+    mask_phone,
+    now_str,
+    parse_credential_payload,
+)
 
-MAX_BODY_BYTES = 1024 * 512  # 单次请求体上限 512 KB
+MAX_BODY_BYTES = 1024 * 1024 * 2  # 单次请求体上限 2 MB（兼容大批量账号凭据导入）
 REQUEST_SOCKET_TIMEOUT = 30.0  # 防止慢速连接长期占用工作线程
 DEFAULT_TRUSTED_PROXIES = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
 
@@ -470,6 +477,19 @@ def make_handler(app: PanelApp):
                 self._send_json(HTTPStatus.OK, {"ok": True, "accounts": app.store.list_accounts_public()})
                 return
 
+            if path == "/api/accounts/export-formats":
+                formats = [
+                    {
+                        "id": k,
+                        "label": v["label"],
+                        "ext": v["ext"],
+                        "desc": v["desc"],
+                    }
+                    for k, v in CREDENTIAL_EXPORT_FORMATS.items()
+                ]
+                self._send_json(HTTPStatus.OK, {"ok": True, "formats": formats})
+                return
+
             if path == "/api/runs":
                 limit, qerr = _parse_query_int(query, "limit", 30, 1, 200, "条数上限")
                 if qerr:
@@ -641,34 +661,208 @@ def make_handler(app: PanelApp):
 
             if path == "/api/accounts/import":
                 raw_text = str(body.get("raw_text") or "")
+                filename = str(body.get("filename") or "").strip()[:120]
                 remark = str(body.get("remark") or "").strip()
-                valid_items, errors = parse_credential_lines(raw_text)
+                conflict_mode = str(body.get("conflict_mode") or "merge").strip().lower()
+                if conflict_mode not in ("merge", "skip"):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "message": "无效的冲突处理策略，请选用 merge 或 skip"},
+                    )
+                    return
+                dry_run = bool(body.get("dry_run", False))
+
+                parsed = parse_credential_payload(raw_text, filename=filename)
+                valid_items = parsed["items"]
+                errors = list(parsed["errors"])
+                detected_format = parsed["detected_format"]
+                duplicate_count = parsed["duplicate_count"]
+
                 if not valid_items:
                     msg = "未解析到有效凭据" if not errors else "；".join(errors[:3])
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": msg, "errors": errors})
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "ok": False,
+                            "message": msg,
+                            "detected_format": detected_format,
+                            "errors": errors,
+                            "preview": [],
+                        },
+                    )
                     return
+
+                existing_vault = app.store.load_vault()
+                if dry_run:
+                    preview = []
+                    create_cnt = 0
+                    update_cnt = 0
+                    skip_cnt = 0
+                    for item in valid_items:
+                        exists = item["phone"] in existing_vault
+                        if exists and conflict_mode == "skip":
+                            action = "skip"
+                            skip_cnt += 1
+                        elif exists:
+                            action = "update"
+                            update_cnt += 1
+                        else:
+                            action = "create"
+                            create_cnt += 1
+                        at_meta = inspect_token_meta(item["access_token"])
+                        rt_meta = inspect_token_meta(item["refresh_token"])
+                        eff_remark = remark if (len(valid_items) == 1 and remark) else item.get("remark", "")
+                        preview.append(
+                            {
+                                "masked_phone": mask_phone(item["phone"]),
+                                "action": action,
+                                "remark": eff_remark,
+                                "enabled": item.get("enabled"),
+                                "has_at": at_meta["present"],
+                                "has_rt": rt_meta["present"],
+                                "at_exp": at_meta["exp_str"],
+                                "rt_exp": rt_meta["exp_str"],
+                                "rt_days_left": rt_meta["days_left"],
+                            }
+                        )
+                    summary_parts = [f"识别格式：{detected_format}", f"有效 {len(valid_items)} 条"]
+                    if create_cnt:
+                        summary_parts.append(f"新增 {create_cnt}")
+                    if update_cnt:
+                        summary_parts.append(f"更新 {update_cnt}")
+                    if skip_cnt:
+                        summary_parts.append(f"跳过已存在 {skip_cnt}")
+                    if duplicate_count:
+                        summary_parts.append(f"批内去重 {duplicate_count}")
+                    if errors:
+                        summary_parts.append(f"拦截 {len(errors)}")
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "dry_run": True,
+                            "detected_format": detected_format,
+                            "message": "，".join(summary_parts),
+                            "valid_count": len(valid_items),
+                            "create_count": create_cnt,
+                            "update_count": update_cnt,
+                            "skip_count": skip_cnt,
+                            "duplicate_count": duplicate_count,
+                            "preview": preview,
+                            "errors": errors,
+                        },
+                    )
+                    return
+
                 saved = []
+                created_count = 0
+                updated_count = 0
+                skipped_count = 0
                 for item in valid_items:
+                    exists = item["phone"] in existing_vault
+                    if exists and conflict_mode == "skip":
+                        skipped_count += 1
+                        continue
+                    eff_remark = remark if (len(valid_items) == 1 and remark) else item.get("remark", "")
+                    item_enabled = item.get("enabled")
                     try:
                         acc = app.store.upsert_account(
                             phone=item["phone"],
                             access_token=item["access_token"],
                             refresh_token=item["refresh_token"],
-                            remark=remark if len(valid_items) == 1 else "",
-                            enabled=True,
+                            remark=eff_remark,
+                            enabled=True if item_enabled is None else bool(item_enabled),
                             source="import",
+                            explicit_enabled=item_enabled,
                         )
                         saved.append(acc)
+                        if exists:
+                            updated_count += 1
+                        else:
+                            created_count += 1
                     except ValueError as exc:
                         errors.append(str(exc))
-                if not saved:
+
+                if not saved and skipped_count == 0:
                     msg = "；".join(errors[:3]) if errors else "未成功导入任何账号"
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": msg, "errors": errors})
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "message": msg, "detected_format": detected_format, "errors": errors},
+                    )
                     return
-                msg = f"成功导入 {len(saved)} 个账号"
+
+                parts_msg = [f"识别为「{detected_format}」"]
+                if saved:
+                    parts_msg.append(f"成功导入 {len(saved)} 个账号（新增 {created_count} / 更新 {updated_count}）")
+                if skipped_count:
+                    parts_msg.append(f"跳过已存在 {skipped_count} 个")
+                if duplicate_count:
+                    parts_msg.append(f"批内去重 {duplicate_count} 条")
                 if errors:
-                    msg += f"，另有 {len(errors)} 行被拦截"
-                self._send_json(HTTPStatus.OK, {"ok": True, "message": msg, "imported": saved, "errors": errors})
+                    parts_msg.append(f"另有 {len(errors)} 条被拦截")
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "detected_format": detected_format,
+                        "message": "，".join(parts_msg),
+                        "imported": saved,
+                        "created_count": created_count,
+                        "updated_count": updated_count,
+                        "skipped_count": skipped_count,
+                        "duplicate_count": duplicate_count,
+                        "errors": errors,
+                    },
+                )
+                return
+
+            if path == "/api/accounts/export":
+                fmt = str(body.get("format") or "lines").strip().lower()
+                scope = str(body.get("scope") or "all").strip().lower()
+                account_ids = body.get("account_ids")
+                rt_only = bool(body.get("rt_only", False))
+                default_inc_remark = fmt not in ("lines", "env")
+                include_remark = bool(body.get("include_remark", default_inc_remark))
+                download = bool(body.get("download", False))
+                try:
+                    exported = app.store.export_accounts_credentials(
+                        fmt=fmt,
+                        scope=scope,
+                        account_ids=account_ids,
+                        rt_only=rt_only,
+                        include_remark=include_remark,
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(exc)})
+                    return
+
+                if download:
+                    self._send_bytes(
+                        HTTPStatus.OK,
+                        exported["download_bytes"],
+                        exported["mime"],
+                        extra_headers=[
+                            ("Content-Disposition", f'attachment; filename="{exported["filename"]}"'),
+                            ("Pragma", "no-cache"),
+                        ],
+                        no_store=True,
+                        with_csp=False,
+                    )
+                    return
+
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "format": exported["format"],
+                        "format_label": exported["format_label"],
+                        "filename": exported["filename"],
+                        "mime": exported["mime"],
+                        "count": exported["count"],
+                        "content": exported["content"],
+                    },
+                    extra_headers=[("Pragma", "no-cache")],
+                )
                 return
 
             if path.startswith("/api/accounts/") and path.endswith("/refresh"):

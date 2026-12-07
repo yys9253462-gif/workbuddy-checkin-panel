@@ -41,12 +41,14 @@ from panel.runner import (
 from panel.scheduler import ScheduleManager
 from panel.server import PanelApp, create_server
 from panel.storage import (
+    CREDENTIAL_EXPORT_FORMATS,
     PanelStore,
     TZ_SHANGHAI,
     _atomic_write_json,
     inspect_token_meta,
     now_shanghai,
     parse_credential_lines,
+    parse_credential_payload,
     validate_credential_pair,
 )
 
@@ -1398,6 +1400,285 @@ def test_http_second_round_endpoints_export_delete_clear_trend_and_diagnostics(t
             raw_diag_text = json.dumps(diag, ensure_ascii=False)
             for forbidden in (fake_phone, fake_at, fake_rt, fake_pp, "r2_diag_at", "password_hash", "password_salt"):
                 assert forbidden not in raw_diag_text
+    finally:
+        server.shutdown()
+        app.runner.shutdown(timeout=5.0)
+        server.server_close()
+
+
+# ---------------- 6. 全格式账号凭据导入与导出往返闭环测试 ----------------
+
+
+def test_parse_credential_payload_all_formats_and_normalization():
+    """验证 12 种常见凭据导入格式自动识别、+86 手机号清洗、批内令牌合并与异常严格拦截。"""
+    p1, p2 = "13800000101", "13900000202"
+    at1 = make_fake_jwt(typ="Bearer", user=p1, tag="f_at1")
+    rt1 = make_fake_jwt(typ="Offline", user=p1, tag="f_rt1")
+    at2 = make_fake_jwt(typ="Bearer", user=p2, tag="f_at2")
+    rt2 = make_fake_jwt(typ="Offline", user=p2, tag="f_rt2")
+
+    # 1. 标准冒号四段带备注 + +86 清洗 + 仅 AT 带备注
+    res_colon = parse_credential_payload(f"+86 138-0000-0101:{at1}:{rt1}:主力满级号\n{p2}:{at2}::仅访问号")
+    assert res_colon["errors"] == []
+    assert len(res_colon["items"]) == 2
+    assert res_colon["items"][0]["phone"] == p1 and res_colon["items"][0]["remark"] == "主力满级号"
+    assert res_colon["items"][1]["phone"] == p2 and res_colon["items"][1]["remark"] == "仅访问号"
+
+    # 2. 环境变量单行与多行引号包裹（含 export 前缀与 @ 拼接）
+    env_single = f'export WORKBUDDY_REFRESH_TOKEN="{p1}:{at1}:{rt1}@{p2}:{at2}:{rt2}"'
+    res_env1 = parse_credential_payload(env_single, filename="prod.env")
+    assert res_env1["errors"] == [] and len(res_env1["items"]) == 2
+    assert "环境变量" in res_env1["detected_format"]
+
+    env_multi = f'WORKBUDDY_REFRESH_TOKEN="\n{p1}:{at1}:{rt1}\n{p2}:{at2}:{rt2}\n"'
+    res_env2 = parse_credential_payload(env_multi)
+    assert res_env2["errors"] == [] and len(res_env2["items"]) == 2
+
+    # 3. 四横杠、单竖线、双竖线与带空 AT 的单竖线
+    res_dash = parse_credential_payload(f"{p1}----{at1}----{rt1}----测试横杠")
+    assert res_dash["errors"] == [] and res_dash["items"][0]["remark"] == "测试横杠"
+    assert "四横杠" in res_dash["detected_format"]
+
+    res_pipe = parse_credential_payload(f"{p1}|{at1}|{rt1}|测试竖线\n{p2}||{rt2}|仅刷新带备注")
+    assert res_pipe["errors"] == [] and len(res_pipe["items"]) == 2
+    assert res_pipe["items"][0]["remark"] == "测试竖线"
+    assert res_pipe["items"][1]["access_token"] == "" and res_pipe["items"][1]["refresh_token"] == rt2
+    assert res_pipe["items"][1]["remark"] == "仅刷新带备注"
+
+    # 4. CSV（带 UTF-8 BOM、中文表头、含逗号备注、防公式注入单引号与状态列）
+    csv_text = (
+        "\ufeff手机号,访问令牌,刷新令牌,备注,状态\n"
+        f'{p1},{at1},{rt1},"主力,一区",启用\n'
+        f'{p2},{at2},{rt2},"\'=SUM(1,2)",暂停\n'
+    )
+    res_csv = parse_credential_payload(csv_text, filename="accounts.csv")
+    assert res_csv["errors"] == [] and len(res_csv["items"]) == 2
+    assert res_csv["items"][0]["remark"] == "主力,一区" and res_csv["items"][0]["enabled"] is True
+    assert res_csv["items"][1]["remark"] == "=SUM(1,2)" and res_csv["items"][1]["enabled"] is False
+
+    # 5. TSV 制表符粘贴（无表头与带表头）
+    res_tsv = parse_credential_payload(f"phone\taccess_token\trefresh_token\tremark\n{p1}\t{at1}\t{rt1}\t表格粘贴")
+    assert res_tsv["errors"] == [] and res_tsv["items"][0]["remark"] == "表格粘贴"
+
+    # 6. JSON 全形态：数组（上游 wb_login_result.json）、字典（wb_refresh_tokens.json）、登录原样响应、NDJSON
+    arr_json = json.dumps([
+        {"phone": p1, "accessToken": at1, "refreshToken": rt1, "note": "驼峰备注"},
+        {"env_line": f"{p2}:{at2}:{rt2}"},
+    ], ensure_ascii=False)
+    res_arr = parse_credential_payload(arr_json, filename="wb_login_result.json")
+    assert res_arr["errors"] == [] and len(res_arr["items"]) == 2
+    assert res_arr["items"][0]["remark"] == "驼峰备注"
+
+    dict_json = json.dumps({
+        p1: {"access_token": at1, "refresh_token": rt1, "enabled": False, "remark": "字典暂停"},
+        p2: f"{at2}:{rt2}",
+    }, ensure_ascii=False)
+    res_dict = parse_credential_payload(dict_json)
+    assert res_dict["errors"] == [] and len(res_dict["items"]) == 2
+    assert res_dict["items"][0]["enabled"] is False and res_dict["items"][0]["remark"] == "字典暂停"
+
+    login_resp_json = json.dumps({"code": 0, "data": {"accessToken": at1, "refreshToken": rt1}})
+    res_resp = parse_credential_payload(login_resp_json)
+    assert res_resp["errors"] == [] and res_resp["items"][0]["phone"] == p1
+
+    ndjson_text = json.dumps({"phone": p1, "at": at1, "rt": rt1}) + "\n" + json.dumps({"phone": p2, "at": at2, "rt": rt2})
+    res_nd = parse_credential_payload(ndjson_text, filename="dump.jsonl")
+    assert res_nd["errors"] == [] and len(res_nd["items"]) == 2 and "NDJSON" in res_nd["detected_format"]
+
+    # 7. YAML、INI 与空格键值对混排
+    yaml_text = f'accounts:\n  - phone: "{p1}"\n    access_token: "{at1}"\n    refresh_token: "{rt1}"\n    remark: "配置号"\n    enabled: false\n'
+    res_yaml = parse_credential_payload(yaml_text, filename="accounts.yaml")
+    assert res_yaml["errors"] == [] and res_yaml["items"][0]["enabled"] is False and res_yaml["items"][0]["remark"] == "配置号"
+
+    ini_text = f"[{p1}]\naccess_token={at1}\nrefresh_token={rt1}\nremark=分段配置\n"
+    res_ini = parse_credential_payload(ini_text, filename="accounts.ini")
+    assert res_ini["errors"] == [] and res_ini["items"][0]["remark"] == "分段配置"
+
+    kv_text = f'phone={p1} access_token={at1} refresh_token={rt1} remark="键值混排"'
+    res_kv = parse_credential_payload(kv_text)
+    assert res_kv["errors"] == [] and res_kv["items"][0]["remark"] == "键值混排"
+
+    # 8. 批内重复账号自动合并补全 AT + RT，且仍严格拦截加密信封与反序令牌
+    res_merge = parse_credential_payload(f"{p1}:{at1}\n{p1}:{rt1}\n$wbEncrypted_bad\n{p2}:{rt2}:{at2}")
+    assert len(res_merge["items"]) == 1
+    assert res_merge["duplicate_count"] == 1
+    assert res_merge["items"][0]["access_token"] == at1 and res_merge["items"][0]["refresh_token"] == rt1
+    assert len(res_merge["errors"]) == 2
+
+
+def test_export_all_nine_formats_and_lossless_roundtrip(tmp_path):
+    """验证 9 种导出格式（含仅 RT 模式与范围筛选）均可正常导出并 100% 往返导回。"""
+    store = PanelStore(str(tmp_path / "data"))
+    p1, p2, p3 = "13800000111", "18800000222", "13900000333"
+    at1, rt1 = make_fake_jwt(typ="Bearer", user=p1, tag="e1a"), make_fake_jwt(typ="Offline", user=p1, tag="e1r")
+    at2, rt2 = make_fake_jwt(typ="Bearer", user=p2, tag="e2a"), make_fake_jwt(typ="Offline", user=p2, tag="e2r")
+    at3, rt3 = make_fake_jwt(typ="Bearer", user=p3, tag="e3a"), make_fake_jwt(typ="Offline", user=p3, tag="e3r")
+
+    store.upsert_account(p1, at1, rt1, remark="=SUM(1,2),一区", enabled=True)
+    store.upsert_account(p2, at2, rt2, remark="主力二号", enabled=True)
+    store.upsert_account(p3, at3, rt3, remark="备用暂停号", enabled=False)
+
+    # 1. 遍历全部 9 种格式：完整导出 -> 解析导回往返验证
+    assert len(CREDENTIAL_EXPORT_FORMATS) == 9
+    for fmt in CREDENTIAL_EXPORT_FORMATS:
+        res = store.export_accounts_credentials(fmt=fmt, scope="all", rt_only=False, include_remark=True)
+        assert res["count"] == 3
+        assert res["filename"].endswith("." + CREDENTIAL_EXPORT_FORMATS[fmt]["ext"])
+        if fmt == "csv":
+            assert res["download_bytes"].startswith(b"\xef\xbb\xbf")
+            # 确认表格公式注入已被转义
+            assert "'=SUM(1,2),一区" in res["content"]
+
+        parsed = parse_credential_payload(res["download_bytes"].decode("utf-8"), filename=res["filename"])
+        assert parsed["errors"] == [], f"格式 {fmt} 导回出现意外错误：{parsed['errors']}"
+        assert len(parsed["items"]) == 3, f"格式 {fmt} 导回数量不一致"
+        by_phone = {x["phone"]: x for x in parsed["items"]}
+        assert set(by_phone.keys()) == {p1, p2, p3}
+        assert by_phone[p1]["access_token"] == at1 and by_phone[p1]["refresh_token"] == rt1
+        assert by_phone[p3]["access_token"] == at3 and by_phone[p3]["refresh_token"] == rt3
+
+        # 结构化格式必须 100% 无损还原备注（含公式字符与逗号）和暂停状态
+        if fmt in ("json", "vault", "csv", "tsv", "yaml"):
+            assert by_phone[p1]["remark"] == "=SUM(1,2),一区", f"格式 {fmt} 备注未无损还原"
+            assert by_phone[p3]["enabled"] is False, f"格式 {fmt} 暂停状态未无损还原"
+            assert by_phone[p2]["enabled"] is True
+
+    # 2. 遍历全部 9 种格式：仅导出刷新令牌（rt_only=True）同样全往返无损
+    for fmt in CREDENTIAL_EXPORT_FORMATS:
+        res_rt = store.export_accounts_credentials(fmt=fmt, scope="all", rt_only=True, include_remark=True)
+        assert at1 not in res_rt["content"]
+        assert rt1 in res_rt["content"]
+        parsed_rt = parse_credential_payload(res_rt["download_bytes"].decode("utf-8"), filename=res_rt["filename"])
+        assert parsed_rt["errors"] == [], f"仅RT模式 {fmt} 导回报错：{parsed_rt['errors']}"
+        assert len(parsed_rt["items"]) == 3
+        by_phone = {x["phone"]: x for x in parsed_rt["items"]}
+        assert by_phone[p1]["access_token"] == "" and by_phone[p1]["refresh_token"] == rt1
+
+    # 3. 导出范围筛选验证（enabled / healthy / selected / 异常拦截）
+    assert store.export_accounts_credentials(fmt="lines", scope="enabled")["count"] == 2
+    assert store.export_accounts_credentials(fmt="lines", scope="healthy")["count"] == 2
+    sel = store.export_accounts_credentials(fmt="json", scope="selected", account_ids=[p2, p3])
+    assert sel["count"] == 2 and p1 not in sel["content"] and p2 in sel["content"] and p3 in sel["content"]
+
+    with pytest.raises(ValueError, match="不支持的导出格式"):
+        store.export_accounts_credentials(fmt="xml")
+    with pytest.raises(ValueError, match="至少 1 个"):
+        store.export_accounts_credentials(fmt="lines", scope="selected", account_ids=[])
+
+
+def test_http_accounts_import_preview_conflict_and_multi_format_export(tmp_path):
+    """真实 HTTP 端到端测试：导入预检不写盘、冲突跳过策略、多格式下载/复制与鉴权/CSRF 防护。"""
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    (engine_dir / "workbuddy_daily.py").write_text("# -*- coding: utf-8 -*-\n", encoding="utf-8")
+
+    app = PanelApp(data_dir=str(tmp_path / "data"), engine_dir=str(engine_dir))
+    app.auth.set_password("CredFlowPass_2026!")
+
+    p1, p2 = "13800000501", "13900000502"
+    at1_old = make_fake_jwt(typ="Bearer", user=p1, tag="old_at1")
+    rt1_old = make_fake_jwt(typ="Offline", user=p1, tag="old_rt1")
+    at1_new = make_fake_jwt(typ="Bearer", user=p1, tag="new_at1")
+    rt1_new = make_fake_jwt(typ="Offline", user=p1, tag="new_rt1")
+    at2 = make_fake_jwt(typ="Bearer", user=p2, tag="at2")
+    rt2 = make_fake_jwt(typ="Offline", user=p2, tag="rt2")
+
+    app.store.upsert_account(p1, at1_old, rt1_old, remark="旧主力", enabled=True)
+
+    server = create_server(app, "127.0.0.1", 0)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    hdr = {"X-Requested-With": "fetch"}
+    try:
+        with requests.Session() as sess:
+            sess.trust_env = False
+            # 1. 未登录必须被 401 拦截
+            assert sess.get(f"{base}/api/accounts/export-formats", timeout=5).status_code == 401
+            assert sess.post(f"{base}/api/accounts/export", headers=hdr, json={"format": "json"}, timeout=5).status_code == 401
+
+            # 登录成功
+            assert sess.post(f"{base}/api/auth/login", headers=hdr, json={"password": "CredFlowPass_2026!"}, timeout=5).status_code == 200
+
+            # 2. 缺少 CSRF 头导出明文凭据必须被 403 拦截
+            assert sess.post(f"{base}/api/accounts/export", json={"format": "json"}, timeout=5).status_code == 403
+
+            # 3. 获取支持格式列表
+            r_fmts = sess.get(f"{base}/api/accounts/export-formats", timeout=5)
+            assert r_fmts.status_code == 200 and len(r_fmts.json()["formats"]) == 9
+
+            # 4. dry_run 预检 CSV（含已存在 p1 与新号 p2，conflict_mode=skip）：不写盘且绝不回传令牌明文
+            csv_payload = (
+                "phone,access_token,refresh_token,remark,enabled\n"
+                f"{p1},{at1_new},{rt1_new},新备注,true\n"
+                f"{p2},{at2},{rt2},暂停备份号,false\n"
+            )
+            r_prev = sess.post(
+                f"{base}/api/accounts/import",
+                headers=hdr,
+                json={"raw_text": csv_payload, "filename": "migrate.csv", "conflict_mode": "skip", "dry_run": True},
+                timeout=5,
+            )
+            assert r_prev.status_code == 200
+            prev_data = r_prev.json()
+            assert prev_data["dry_run"] is True
+            assert prev_data["create_count"] == 1 and prev_data["skip_count"] == 1
+            assert at1_new not in r_prev.text and rt2 not in r_prev.text
+            # 确认确实没有写入 p2
+            assert p2 not in app.store.load_vault()
+
+            # 5. 正式以 conflict_mode=skip 导入：跳过 p1（保持旧令牌），新增 p2（保持暂停态与备注）
+            r_imp_skip = sess.post(
+                f"{base}/api/accounts/import",
+                headers=hdr,
+                json={"raw_text": csv_payload, "filename": "migrate.csv", "conflict_mode": "skip"},
+                timeout=5,
+            )
+            assert r_imp_skip.status_code == 200
+            imp_skip = r_imp_skip.json()
+            assert imp_skip["created_count"] == 1 and imp_skip["skipped_count"] == 1
+            vault_after_skip = app.store.load_vault()
+            assert vault_after_skip[p1]["access_token"] == at1_old
+            assert vault_after_skip[p2]["access_token"] == at2 and vault_after_skip[p2]["enabled"] is False
+            assert vault_after_skip[p2]["remark"] == "暂停备份号"
+
+            # 6. 以 conflict_mode=merge 导入：更新 p1 到新令牌与新备注
+            r_imp_merge = sess.post(
+                f"{base}/api/accounts/import",
+                headers=hdr,
+                json={"raw_text": csv_payload, "filename": "migrate.csv", "conflict_mode": "merge"},
+                timeout=5,
+            )
+            assert r_imp_merge.status_code == 200 and r_imp_merge.json()["updated_count"] == 2
+            assert app.store.load_vault()[p1]["access_token"] == at1_new
+            assert app.store.load_vault()[p1]["remark"] == "新备注"
+
+            # 7. POST /api/accounts/export 复制模式（JSON 响应 + 严格禁止缓存头）
+            r_exp_json = sess.post(
+                f"{base}/api/accounts/export",
+                headers=hdr,
+                json={"format": "json", "scope": "selected", "account_ids": [p2], "download": False},
+                timeout=5,
+            )
+            assert r_exp_json.status_code == 200
+            assert "no-store" in r_exp_json.headers.get("Cache-Control", "").lower()
+            assert "no-cache" in r_exp_json.headers.get("Pragma", "").lower()
+            exp_body = r_exp_json.json()
+            assert exp_body["count"] == 1 and p2 in exp_body["content"] and p1 not in exp_body["content"]
+
+            # 8. POST /api/accounts/export 下载文件流模式（CSV 带 BOM + attachment 文件名）
+            r_exp_dl = sess.post(
+                f"{base}/api/accounts/export",
+                headers=hdr,
+                json={"format": "csv", "scope": "all", "download": True},
+                timeout=5,
+            )
+            assert r_exp_dl.status_code == 200
+            assert "attachment;" in r_exp_dl.headers.get("Content-Disposition", "")
+            assert ".csv" in r_exp_dl.headers.get("Content-Disposition", "")
+            assert r_exp_dl.content.startswith(b"\xef\xbb\xbf")
+            assert p1.encode("utf-8") in r_exp_dl.content and p2.encode("utf-8") in r_exp_dl.content
     finally:
         server.shutdown()
         app.runner.shutdown(timeout=5.0)

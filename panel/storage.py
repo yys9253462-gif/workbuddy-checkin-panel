@@ -4,8 +4,10 @@
 import base64
 import contextlib
 import copy
+import csv
 import datetime
 import errno
+import io
 import json
 import math
 import os
@@ -32,8 +34,71 @@ ALLOWED_ISSUERS = {
 JWT_STRICT_RE = re.compile(r"^eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+$")
 # 账号标识非法控制字符检测
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+# 中国大陆 11 位手机号清洗匹配（兼容 +86 / 0086 / 86 前缀及空格横杠）
+CN_PHONE_PREFIX_RE = re.compile(r"^(?:\+?86|0086)?(1[3-9]\d{9})$")
 # 仅在明显分隔多条凭据时才把 @ 视为换行，避免误拆邮箱账号
-AT_TOKEN_SEP_RE = re.compile(r"@(?=(?:eyJ|\+?\d{6,15}:))")
+AT_TOKEN_SEP_RE = re.compile(r"@(?=(?:eyJ|\+?\d{6,15}(?::|----|\||\t|,|;)))")
+# 环境变量包装行匹配（兼容 WORKBUDDY_REFRESH_TOKEN / WB_ACCOUNTS / TOKENS 等常见变量名）
+ENV_ASSIGN_RE = re.compile(
+    r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]{1,63})\s*=\s*(.*)$"
+)
+# 常见导入导出格式元数据表（供服务端导出与前端展示共用）
+CREDENTIAL_EXPORT_FORMATS = {
+    "lines": {
+        "label": "标准冒号行（手机号:AT:RT）",
+        "ext": "txt",
+        "mime": "text/plain; charset=utf-8",
+        "desc": "每行一条，面板与上游脚本通用推荐格式",
+    },
+    "env": {
+        "label": "环境变量单行（WORKBUDDY_REFRESH_TOKEN）",
+        "ext": "env",
+        "mime": "text/plain; charset=utf-8",
+        "desc": "以 @ 拼接多账号，可直接填入青龙 / Docker / 自动化变量",
+    },
+    "json": {
+        "label": "完整备份 JSON（含备注与启停状态）",
+        "ext": "json",
+        "mime": "application/json; charset=utf-8",
+        "desc": "跨服务器无损迁移首选，完整保留备注与启用状态",
+    },
+    "vault": {
+        "label": "上游引擎字典（wb_refresh_tokens.json）",
+        "ext": "json",
+        "mime": "application/json; charset=utf-8",
+        "desc": "兼容上游 workbuddy_daily.py 令牌池字典结构",
+    },
+    "csv": {
+        "label": "表格文件 CSV（Excel / WPS 兼容）",
+        "ext": "csv",
+        "mime": "text/csv; charset=utf-8",
+        "desc": "带表头与 UTF-8 签名，Excel 双击打开中文不乱码",
+    },
+    "tsv": {
+        "label": "制表符文本 TSV（直接粘贴表格）",
+        "ext": "tsv",
+        "mime": "text/tab-separated-values; charset=utf-8",
+        "desc": "Tab 分列，适合直接复制粘贴到在线表格",
+    },
+    "dash4": {
+        "label": "四横杠分隔（手机号----AT----RT----备注）",
+        "ext": "txt",
+        "mime": "text/plain; charset=utf-8",
+        "desc": "兼容各类批量账号管理工具常用格式",
+    },
+    "pipe": {
+        "label": "竖线分隔（手机号|AT|RT|备注）",
+        "ext": "txt",
+        "mime": "text/plain; charset=utf-8",
+        "desc": "简洁单行分隔格式，方便脚本切分处理",
+    },
+    "yaml": {
+        "label": "结构化清单 YAML",
+        "ext": "yaml",
+        "mime": "text/yaml; charset=utf-8",
+        "desc": "易读易审阅的配置清单格式，保留备注与状态",
+    },
+}
 # 运行日志落库上限（防止异常脚本刷屏撑爆数据库）
 MAX_STORED_LOG_CHARS = 2 * 1024 * 1024
 
@@ -334,31 +399,182 @@ def validate_credential_pair(access_token: str, refresh_token: str) -> list:
     return errors
 
 
-def parse_credential_lines(raw_text: str) -> tuple:
-    """解析多行导入文本，返回 (合法账号列表, 错误明细列表)。"""
-    valid_items = []
-    errors = []
-    normalized = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
-    text = AT_TOKEN_SEP_RE.sub("\n", normalized)
-    for idx, line in enumerate(text.splitlines(), 1):
-        item = line.strip().strip('"').strip("'").strip()
-        if not item or item.startswith("#"):
-            continue
-        if "$wbEncrypted" in item or '"envelope"' in item:
-            errors.append(f"第 {idx} 行是新版客户端加密信封，请使用短信验证码登录获取明文凭据")
-            continue
-        # 兼容中文全角冒号误输入（仅在不影响载荷字符的前提下做分段辅助）
-        if ":" not in item and "：" in item:
-            item = item.replace("：", ":")
-        parts = item.split(":", 2)
-        phone, at, rt = "", "", ""
-        if len(parts) == 3:
-            phone, at, rt = parts[0].strip(), parts[1].strip(), parts[2].strip()
+def _normalize_possible_phone(raw: str) -> str:
+    """若账号标识是带区号/分隔符的中国大陆 11 位手机号，清洗为纯 11 位；非手机号标识保持原样。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    compact = re.sub(r"[\s\-()]+", "", text)
+    m = CN_PHONE_PREFIX_RE.match(compact)
+    if m:
+        return m.group(1)
+    return text
+
+
+def _parse_optional_bool(val):
+    """把多格式导入中的启用状态字段转为 True/False，未提供或无法判断则返回 None。"""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(int(val))
+    low = str(val).strip().lower()
+    if not low:
+        return None
+    if low in ("1", "true", "yes", "y", "on", "enabled", "active", "normal", "是", "启用", "开启", "正常"):
+        return True
+    if low in ("0", "false", "no", "n", "off", "disabled", "paused", "inactive", "否", "暂停", "禁用", "关闭", "停用"):
+        return False
+    return None
+
+
+def _clean_import_remark(val: str) -> str:
+    """清理导入备注中的控制字符与首尾空白，并限制最长 40 字。"""
+    text = CONTROL_CHAR_RE.sub("", str(val or "").strip())
+    return text[:40]
+
+
+def _extract_from_mapping(obj: dict, fallback_phone: str = "") -> dict:
+    """从任意风格的字典对象中提取凭据字段（兼容驼峰、下划线、中文字段名与嵌套 data）。"""
+    if not isinstance(obj, dict):
+        return {}
+    # 兼容直接粘贴登录接口原样响应：{"code": 0, "data": {"accessToken": ..., "refreshToken": ...}}
+    if isinstance(obj.get("data"), dict) and not any(
+        k in obj for k in ("access_token", "accessToken", "refresh_token", "refreshToken", "at", "rt", "env_line")
+    ):
+        merged = dict(obj["data"])
+        for k in ("phone", "account", "user", "username", "remark", "note", "enabled"):
+            if k in obj and k not in merged:
+                merged[k] = obj[k]
+        obj = merged
+
+    lower_map = {str(k).strip().lower(): v for k, v in obj.items()}
+
+    def _pick(*keys):
+        for k in keys:
+            v = lower_map.get(k)
+            if v is not None and str(v).strip() != "":
+                return v
+        return ""
+
+    phone = _pick("phone", "account", "id", "user", "username", "mobile", "uid_phone", "手机号", "账号", "账号标识")
+    at = _pick("access_token", "accesstoken", "at", "token", "access", "访问令牌")
+    rt = _pick("refresh_token", "refreshtoken", "rt", "refresh", "刷新令牌")
+    remark = _pick("remark", "note", "memo", "label", "name", "comment", "备注", "说明")
+    enabled_raw = None
+    for k in ("enabled", "enable", "active", "is_enabled", "status", "启用", "启用状态", "状态"):
+        if k in lower_map and lower_map[k] is not None and str(lower_map[k]).strip() != "":
+            enabled_raw = lower_map[k]
+            break
+    env_line = _pick("env_line", "line", "credential", "cred", "raw", "凭据")
+
+    # 若对象中未单独拆出 AT/RT，但提供了 env_line / credential 字符串，则交由行解析补全
+    if not at and not rt and env_line:
+        parsed_line = _parse_single_text_record(str(env_line))
+        if parsed_line and not parsed_line.get("error"):
+            phone = phone or parsed_line.get("phone", "")
+            at = parsed_line.get("access_token", "")
+            rt = parsed_line.get("refresh_token", "")
+            remark = remark or parsed_line.get("remark", "")
+
+    return {
+        "phone": str(phone or fallback_phone or "").strip(),
+        "access_token": str(at or "").strip(),
+        "refresh_token": str(rt or "").strip(),
+        "remark": _clean_import_remark(remark),
+        "enabled": _parse_optional_bool(enabled_raw),
+    }
+
+
+def _parse_single_text_record(line: str) -> dict:
+    """解析单条非结构化文本凭据，支持冒号、四横杠、竖线、制表符、逗号、分号与键值对混排。"""
+    item = str(line or "").strip()
+    if not item or item.startswith("#") or item.startswith("//"):
+        return {}
+    # 剥离可能包裹整行的成对引号
+    if len(item) >= 2 and item[0] == item[-1] and item[0] in ('"', "'"):
+        item = item[1:-1].strip()
+    if not item:
+        return {}
+    if "$wbEncrypted" in item or '"envelope"' in item:
+        return {"error": "是新版客户端加密信封，请使用短信验证码登录获取明文凭据"}
+
+    # 剥离单行环境变量前缀（如 export WORKBUDDY_REFRESH_TOKEN=... 或 WB_TOKEN=...）
+    m_env = ENV_ASSIGN_RE.match(item)
+    if m_env:
+        val_part = m_env.group(2).strip()
+        if len(val_part) >= 2 and val_part[0] == val_part[-1] and val_part[0] in ('"', "'"):
+            val_part = val_part[1:-1].strip()
+        # 仅当值部分明显像凭据而非普通键值对（如 phone=...）时剥离外层变量名
+        if "eyJ" in val_part or ":" in val_part or "----" in val_part or "|" in val_part:
+            key_low = m_env.group(1).lower()
+            if key_low not in ("phone", "account", "access_token", "accesstoken", "refresh_token", "refreshtoken", "at", "rt"):
+                item = val_part
+
+    # 兼容空格分隔的 key=value 混排（例如 phone=138... access_token=eyJ... refresh_token=eyJ... remark=主力）
+    if re.search(r"\b(?:access_token|accessToken|refresh_token|refreshToken|at|rt)\s*=", item, re.I):
+        kv_pairs = re.findall(
+            r'([A-Za-z_\u4e00-\u9fa5]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,;]+))',
+            item,
+        )
+        if kv_pairs:
+            kv_dict = {k: (v1 or v2 or v3) for k, v1, v2, v3 in kv_pairs}
+            extracted = _extract_from_mapping(kv_dict)
+            if extracted.get("access_token") or extracted.get("refresh_token"):
+                return extracted
+
+    # 依次探测显式多列分隔符：仅当拆分后确实切出至少一个独立标准 JWT 时才采纳，防止备注内含逗号/分号/竖线误拆冒号行
+    parts = None
+    sep_used = ""
+    candidates = []
+    if "----" in item:
+        candidates.append(("----", [p.strip() for p in item.split("----")]))
+    if "||" in item and "|" not in item.replace("||", ""):
+        candidates.append(("||", [p.strip() for p in item.split("||")]))
+    elif "|" in item:
+        candidates.append(("|", [p.strip() for p in item.split("|")]))
+    if "\t" in item:
+        candidates.append(("\t", [p.strip() for p in item.split("\t")]))
+    if ";" in item and "eyJ" in item:
+        candidates.append((";", [p.strip() for p in item.split(";")]))
+    if "," in item and "eyJ" in item:
+        try:
+            row = next(csv.reader([item]))
+            candidates.append((",", [p.strip() for p in row]))
+        except Exception:
+            candidates.append((",", [p.strip() for p in item.split(",")]))
+
+    for cand_sep, cand_parts in candidates:
+        if any(JWT_STRICT_RE.match(p) for p in cand_parts):
+            parts = cand_parts
+            sep_used = cand_sep
+            break
+
+    phone, at, rt, remark, enabled = "", "", "", "", None
+
+    if parts is not None:
+        # 过滤纯空尾列，但保留中间空占位（如 手机号||RT 或 手机号----''----RT）
+        while len(parts) > 3 and not parts[-1]:
+            parts.pop()
+        if len(parts) >= 4:
+            # 判断前两列是否就是 AT, RT（省略手机号场景）
+            if parts[0].startswith("eyJ"):
+                at, rt, remark = parts[0], parts[1], parts[2]
+                enabled = _parse_optional_bool(parts[3])
+            else:
+                phone, at, rt, remark = parts[0], parts[1], parts[2], parts[3]
+                if len(parts) >= 5:
+                    enabled = _parse_optional_bool(parts[4])
+        elif len(parts) == 3:
+            if parts[0].startswith("eyJ") and parts[1].startswith("eyJ"):
+                at, rt, remark = parts[0], parts[1], parts[2]
+            else:
+                phone, at, rt = parts[0], parts[1], parts[2]
         elif len(parts) == 2:
-            left, right = parts[0].strip(), parts[1].strip()
+            left, right = parts[0], parts[1]
             if left.startswith("eyJ"):
                 at, rt = left, right
-                phone = str(decode_jwt_payload(at).get("preferred_username") or "").strip()
             else:
                 phone = left
                 right_meta = inspect_token_meta(right)
@@ -366,35 +582,491 @@ def parse_credential_lines(raw_text: str) -> tuple:
                     at = right
                 else:
                     rt = right
-        else:
-            meta = inspect_token_meta(item)
-            if meta["typ"] == "Offline":
-                rt = item
-                phone = meta["user"]
-            elif meta["typ"] == "Bearer" or item.startswith("eyJ"):
-                at = item
-                phone = meta["user"]
+        elif len(parts) == 1:
+            parts = None
+
+    if parts is None:
+        # 兼容中文全角冒号误输入（仅在无英文冒号时替换）
+        colon_item = item.replace("：", ":") if (":" not in item and "：" in item) else item
+        # 尝试识别带第 4 段备注的「手机号:AT:RT:备注」，前提是第 2/3 段均为合法 JWT 或空占位
+        cparts4 = colon_item.split(":", 3)
+        if len(cparts4) == 4:
+            _p1, _p2 = cparts4[1].strip(), cparts4[2].strip()
+            _p1_ok = (not _p1) or bool(JWT_STRICT_RE.match(_p1))
+            _p2_ok = (not _p2) or bool(JWT_STRICT_RE.match(_p2))
+            if (_p1 or _p2) and _p1_ok and _p2_ok:
+                phone, at, rt, remark = (
+                    cparts4[0].strip(),
+                    _p1,
+                    _p2,
+                    cparts4[3].strip(),
+                )
             else:
-                errors.append(f"第 {idx} 行无法识别格式，请按「手机号:访问令牌:刷新令牌」填写")
+                cparts4 = []
+        if len(cparts4) != 4:
+            cparts = colon_item.split(":", 2)
+            if len(cparts) == 3:
+                phone, at, rt = cparts[0].strip(), cparts[1].strip(), cparts[2].strip()
+            elif len(cparts) == 2:
+                left, right = cparts[0].strip(), cparts[1].strip()
+                if left.startswith("eyJ"):
+                    at, rt = left, right
+                else:
+                    phone = left
+                    right_meta = inspect_token_meta(right)
+                    if right_meta["typ"] == "Bearer":
+                        at = right
+                    else:
+                        rt = right
+            else:
+                meta = inspect_token_meta(colon_item)
+                if meta["typ"] == "Offline":
+                    rt = colon_item
+                    phone = meta["user"]
+                elif meta["typ"] == "Bearer" or colon_item.startswith("eyJ"):
+                    at = colon_item
+                    phone = meta["user"]
+                else:
+                    return {"error": "无法识别格式，支持冒号 / 四横杠 / 竖线 / CSV / JSON / YAML 等格式"}
+
+    return {
+        "phone": phone,
+        "access_token": at,
+        "refresh_token": rt,
+        "remark": _clean_import_remark(remark),
+        "enabled": enabled,
+        "_sep": sep_used or ":",
+    }
+
+
+def _parse_json_candidates(text: str) -> tuple:
+    """尝试解析任意形态的 JSON / NDJSON，返回 (是否命中JSON, 格式名, 原始记录列表, 错误列表)。"""
+    stripped = text.strip()
+    if not stripped:
+        return False, "", [], []
+
+    # 1. 尝试整体 JSON 解析
+    if stripped[0] in ("{", "["):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            data = None
+        if data is not None:
+            records = []
+            errors = []
+            if isinstance(data, list):
+                fmt_name = "JSON 数组（兼容上游登录工具导出）"
+                for idx, elem in enumerate(data, 1):
+                    if isinstance(elem, dict):
+                        rec = _extract_from_mapping(elem)
+                        rec["_label"] = f"第 {idx} 项"
+                        records.append(rec)
+                    elif isinstance(elem, str):
+                        rec = _parse_single_text_record(elem)
+                        if rec:
+                            rec["_label"] = f"第 {idx} 项"
+                            records.append(rec)
+                    else:
+                        errors.append(f"第 {idx} 项不是合法的账号对象或凭据字符串")
+                return True, fmt_name, records, errors
+            if isinstance(data, dict):
+                # 1a. 标准面板备份或嵌套 accounts / items / list / data 数组
+                arr = None
+                for key in ("accounts", "items", "list", "credentials", "tokens"):
+                    if isinstance(data.get(key), list):
+                        arr = data[key]
+                        break
+                if arr is not None:
+                    fmt_name = "JSON 备份清单"
+                    for idx, elem in enumerate(arr, 1):
+                        if isinstance(elem, dict):
+                            rec = _extract_from_mapping(elem)
+                            rec["_label"] = f"第 {idx} 项"
+                            records.append(rec)
+                        elif isinstance(elem, str):
+                            rec = _parse_single_text_record(elem)
+                            if rec:
+                                rec["_label"] = f"第 {idx} 项"
+                                records.append(rec)
+                        else:
+                            errors.append(f"第 {idx} 项格式无效")
+                    return True, fmt_name, records, errors
+
+                # 1b. 单账号对象（或官方登录响应 {"code": 0, "data": {"accessToken": ...}}）
+                single = _extract_from_mapping(data)
+                if single.get("access_token") or single.get("refresh_token"):
+                    single["_label"] = "JSON 对象"
+                    return True, "JSON 单账号对象", [single], []
+
+                # 1c. 账号字典映射（兼容 accounts_vault.json 与 wb_refresh_tokens.json）
+                dict_records = []
+                for k, v in data.items():
+                    if isinstance(v, dict):
+                        rec = _extract_from_mapping(v, fallback_phone=str(k))
+                        rec["_label"] = f"键 {mask_phone(str(k))}"
+                        dict_records.append(rec)
+                    elif isinstance(v, str) and ("eyJ" in v or "$wbEncrypted" in v):
+                        rec = _parse_single_text_record(v)
+                        if rec:
+                            if not rec.get("phone"):
+                                rec["phone"] = str(k)
+                            rec["_label"] = f"键 {mask_phone(str(k))}"
+                            dict_records.append(rec)
+                if dict_records:
+                    return True, "JSON 账号字典（保险库 / 引擎池格式）", dict_records, []
+                return True, "JSON", [], ["JSON 中未找到任何可识别的账号凭据字段"]
+
+    # 2. 尝试 NDJSON / JSONL（每非空行均为独立 JSON 对象）
+    non_empty = [ln.strip() for ln in stripped.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if non_empty and all(ln.startswith("{") and ln.endswith("}") for ln in non_empty):
+        records = []
+        errors = []
+        for idx, ln in enumerate(non_empty, 1):
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                errors.append(f"第 {idx} 行 JSON 语法无效")
                 continue
+            if isinstance(obj, dict):
+                rec = _extract_from_mapping(obj)
+                rec["_label"] = f"第 {idx} 行"
+                records.append(rec)
+            else:
+                errors.append(f"第 {idx} 行不是 JSON 对象")
+        return True, "NDJSON / JSONL 逐行对象", records, errors
+
+    return False, "", [], []
+
+
+def _parse_yaml_or_ini_candidates(text: str, filename: str = "") -> tuple:
+    """零依赖轻量解析 YAML 列表清单与 INI 分节格式，返回 (是否命中, 格式名, 原始记录列表, 错误列表)。"""
+    fn_low = str(filename or "").strip().lower()
+    lines = text.splitlines()
+    non_empty = [ln for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+    if not non_empty:
+        return False, "", [], []
+
+    # 1. INI 分节格式：[13800000001]\naccess_token=...\nrefresh_token=...
+    if any(re.match(r"^\s*\[[^\[\]]+\]\s*$", ln) for ln in non_empty) and any(
+        re.match(r"^\s*(?:access_token|refresh_token|at|rt)\s*=", ln, re.I) for ln in non_empty
+    ):
+        records = []
+        current = None
+        for ln in non_empty:
+            m_sec = re.match(r"^\s*\[([^\[\]]+)\]\s*$", ln)
+            if m_sec:
+                if current:
+                    records.append(current)
+                current = {"_section": m_sec.group(1).strip()}
+                continue
+            if current is not None and "=" in ln:
+                k, v = ln.split("=", 1)
+                val = v.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                    val = val[1:-1]
+                current[k.strip()] = val
+        if current:
+            records.append(current)
+        extracted = []
+        for idx, obj in enumerate(records, 1):
+            sec = obj.pop("_section", "")
+            rec = _extract_from_mapping(obj, fallback_phone=sec)
+            rec["_label"] = f"第 {idx} 节"
+            extracted.append(rec)
+        return True, "INI 配置分节", extracted, []
+
+    # 2. YAML 列表格式（以 "- phone:" / "accounts:" 等开头或 .yaml/.yml 扩展名）
+    yaml_item_re = re.compile(r"^\s*-\s*([A-Za-z_\u4e00-\u9fa5]+)\s*:\s*(.*)$")
+    yaml_kv_re = re.compile(r"^\s+([A-Za-z_\u4e00-\u9fa5]+)\s*:\s*(.*)$")
+    looks_yaml = fn_low.endswith((".yaml", ".yml")) or any(
+        yaml_item_re.match(ln) and yaml_item_re.match(ln).group(1).lower()
+        in ("phone", "account", "access_token", "accesstoken", "refresh_token", "refreshtoken", "at", "rt", "手机号", "账号")
+        for ln in non_empty
+    )
+    if looks_yaml:
+        raw_objs = []
+        cur = None
+
+        def _unquote_yaml(s: str) -> str:
+            val = s.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                if val[0] == '"':
+                    try:
+                        return json.loads(val)
+                    except Exception:
+                        return val[1:-1]
+                return val[1:-1].replace("''", "'")
+            return val
+
+        for ln in non_empty:
+            m_item = yaml_item_re.match(ln)
+            if m_item:
+                if cur:
+                    raw_objs.append(cur)
+                cur = {m_item.group(1).strip(): _unquote_yaml(m_item.group(2))}
+                continue
+            m_kv = yaml_kv_re.match(ln)
+            if m_kv and cur is not None:
+                cur[m_kv.group(1).strip()] = _unquote_yaml(m_kv.group(2))
+                continue
+            # 支持 `-` 独占一行后跟缩进键值
+            if re.match(r"^\s*-\s*$", ln):
+                if cur:
+                    raw_objs.append(cur)
+                cur = {}
+        if cur:
+            raw_objs.append(cur)
+        if raw_objs:
+            extracted = []
+            for idx, obj in enumerate(raw_objs, 1):
+                rec = _extract_from_mapping(obj)
+                rec["_label"] = f"第 {idx} 项"
+                extracted.append(rec)
+            return True, "YAML 账号清单", extracted, []
+
+    return False, "", [], []
+
+
+def _parse_csv_or_tsv_candidates(text: str, filename: str = "") -> tuple:
+    """检测并解析带表头的 CSV / TSV 表格文件，返回 (是否命中, 格式名, 原始记录列表, 错误列表)。"""
+    fn_low = str(filename or "").strip().lower()
+    raw_lines = [ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not raw_lines:
+        return False, "", [], []
+
+    first = raw_lines[0]
+    header_keywords = {
+        "phone", "account", "id", "user", "username", "mobile",
+        "access_token", "accesstoken", "at", "token",
+        "refresh_token", "refreshtoken", "rt",
+        "remark", "note", "memo", "enabled", "status",
+        "手机号", "账号", "访问令牌", "刷新令牌", "备注", "状态", "启用",
+    }
+
+    delimiter = None
+    if "\t" in first:
+        cand_cols = [c.strip().strip('"').strip("'").lower() for c in first.split("\t")]
+        if sum(1 for c in cand_cols if c in header_keywords) >= 2:
+            delimiter = "\t"
+    if delimiter is None and "," in first:
+        try:
+            cand_cols = [c.strip().lower() for c in next(csv.reader([first]))]
+        except Exception:
+            cand_cols = []
+        if sum(1 for c in cand_cols if c in header_keywords) >= 2:
+            delimiter = ","
+    if delimiter is None and fn_low.endswith(".tsv"):
+        delimiter = "\t"
+    elif delimiter is None and fn_low.endswith(".csv"):
+        delimiter = ","
+
+    if delimiter is None:
+        return False, "", [], []
+
+    fmt_name = "TSV 制表符表格" if delimiter == "\t" else "CSV 表格"
+    reader = csv.reader(io.StringIO("\n".join(raw_lines)), delimiter=delimiter)
+    rows = [r for r in reader if any(cell.strip() for cell in r)]
+    if not rows:
+        return True, fmt_name, [], ["表格中未找到有效数据行"]
+
+    first_norm = [c.strip().lower() for c in rows[0]]
+    has_header = sum(1 for c in first_norm if c in header_keywords) >= 2 and not any(
+        c.startswith("eyj") for c in first_norm
+    )
+
+    records = []
+    if has_header:
+        headers = [c.strip() for c in rows[0]]
+        for idx, row in enumerate(rows[1:], 2):
+            row_map = {}
+            for col_i, h in enumerate(headers):
+                if col_i < len(row):
+                    val = row[col_i].strip()
+                    # 去除导出时为防表格公式注入而添加的前置单引号
+                    if h.lower() in ("remark", "note", "memo", "备注") and len(val) >= 2 and val[0] == "'" and val[1] in ("=", "+", "-", "@"):
+                        val = val[1:]
+                    row_map[h] = val
+            rec = _extract_from_mapping(row_map)
+            rec["_label"] = f"第 {idx} 行"
+            records.append(rec)
+    else:
+        for idx, row in enumerate(rows, 1):
+            rec = _parse_single_text_record(delimiter.join(row))
+            if rec:
+                rec["_label"] = f"第 {idx} 行"
+                records.append(rec)
+
+    return True, fmt_name, records, []
+
+
+def _expand_env_multiline_blocks(text: str) -> tuple:
+    """识别并展开类似 WORKBUDDY_REFRESH_TOKEN=\"...多行...\" 的环境变量定义。"""
+    stripped = text.strip()
+    m = re.match(r'^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(["\'])([\s\S]*)\1\s*$', stripped)
+    if m and ("eyJ" in m.group(2) or "$wbEncrypted" in m.group(2)):
+        return True, m.group(2)
+    return False, text
+
+
+def parse_credential_payload(raw_text: str, filename: str = "", deduplicate: bool = True) -> dict:
+    """全格式智能解析导入凭据，返回结构化结果字典：
+    {
+      "detected_format": str,
+      "items": [{"phone", "access_token", "refresh_token", "remark", "enabled"}],
+      "errors": [str, ...],
+      "duplicate_count": int,
+    }
+    """
+    normalized = str(raw_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.strip():
+        return {"detected_format": "空内容", "items": [], "errors": [], "duplicate_count": 0}
+
+    detected_format = ""
+    raw_records = []
+    pre_errors = []
+
+    # 1. JSON / NDJSON 优先识别
+    hit, fmt, recs, errs = _parse_json_candidates(normalized)
+    if hit:
+        detected_format, raw_records, pre_errors = fmt, recs, errs
+    else:
+        # 2. YAML / INI 结构化配置
+        hit, fmt, recs, errs = _parse_yaml_or_ini_candidates(normalized, filename=filename)
+        if hit:
+            detected_format, raw_records, pre_errors = fmt, recs, errs
+        else:
+            # 3. 带表头或显式扩展名的 CSV / TSV
+            hit, fmt, recs, errs = _parse_csv_or_tsv_candidates(normalized, filename=filename)
+            if hit:
+                detected_format, raw_records, pre_errors = fmt, recs, errs
+            else:
+                # 4. 环境变量 / 多分隔符逐行格式（冒号、四横杠、竖线、Tab、逗号、分号、@ 拼接）
+                env_wrapped, body_text = _expand_env_multiline_blocks(normalized)
+                has_at_sep = bool(AT_TOKEN_SEP_RE.search(body_text))
+                expanded = AT_TOKEN_SEP_RE.sub("\n", body_text)
+                seps_seen = set()
+                has_env_line = env_wrapped
+                for idx, line in enumerate(expanded.splitlines(), 1):
+                    s = line.strip()
+                    if not s or s.startswith("#") or s.startswith("//"):
+                        continue
+                    if ENV_ASSIGN_RE.match(s) and not s.lower().startswith(("phone=", "account=", "access_token=", "refresh_token=")):
+                        has_env_line = True
+                    rec = _parse_single_text_record(s)
+                    if not rec:
+                        continue
+                    rec["_label"] = f"第 {idx} 行"
+                    if rec.get("_sep"):
+                        seps_seen.add(rec["_sep"])
+                    raw_records.append(rec)
+                if has_env_line or has_at_sep:
+                    detected_format = "环境变量 / @ 拼接格式"
+                elif "----" in seps_seen:
+                    detected_format = "四横杠分隔（----）"
+                elif "|" in seps_seen or "||" in seps_seen:
+                    detected_format = "竖线分隔（|）"
+                elif "\t" in seps_seen:
+                    detected_format = "制表符分隔（TSV）"
+                elif "," in seps_seen or ";" in seps_seen:
+                    detected_format = "逗号 / 分号分隔"
+                else:
+                    detected_format = "标准冒号行（手机号:AT:RT）"
+
+    # 统一字段标准化、严格安全校验与可选同批去重合并
+    errors = list(pre_errors)
+    raw_valid_items = []
+    dedup_order = []
+    dedup_map = {}
+    duplicate_count = 0
+
+    for rec in raw_records:
+        label = str(rec.get("_label") or "凭据项")
+        if rec.get("error"):
+            errors.append(f"{label}{rec['error']}")
+            continue
+        at = str(rec.get("access_token") or "").strip()
+        rt = str(rec.get("refresh_token") or "").strip()
+        phone = _normalize_possible_phone(str(rec.get("phone") or "").strip())
+        remark = _clean_import_remark(rec.get("remark") or "")
+        enabled = rec.get("enabled")
+
+        if not phone and at:
+            phone = _normalize_possible_phone(str(decode_jwt_payload(at).get("preferred_username") or "").strip())
+        if not phone and rt:
+            phone = _normalize_possible_phone(str(decode_jwt_payload(rt).get("preferred_username") or "").strip())
         if not phone:
-            phone = str(decode_jwt_payload(at).get("preferred_username") or "").strip()
-        if not phone:
-            phone = str(decode_jwt_payload(rt).get("preferred_username") or "").strip()
-        if not phone:
-            errors.append(f"第 {idx} 行缺少手机号且无法从令牌反推，请补充「手机号:」前缀")
+            errors.append(f"{label}缺少手机号且无法从令牌反推，请补充账号标识")
             continue
         try:
             phone = _validate_account_key(phone)
         except ValueError as exc:
-            errors.append(f"第 {idx} 行：{exc}")
+            errors.append(f"{label}：{exc}")
             continue
         pair_errors = validate_credential_pair(at, rt)
         if pair_errors:
-            errors.append(f"第 {idx} 行（{mask_phone(phone)}）：{'；'.join(pair_errors)}")
+            errors.append(f"{label}（{mask_phone(phone)}）：{'；'.join(pair_errors)}")
             continue
-        valid_items.append({"phone": phone, "access_token": at, "refresh_token": rt})
-    return valid_items, errors
+        item = {
+            "phone": phone,
+            "access_token": at,
+            "refresh_token": rt,
+            "remark": remark,
+            "enabled": enabled,
+        }
+        raw_valid_items.append(item)
+        if phone in dedup_map:
+            duplicate_count += 1
+            prev = dedup_map[phone]
+            merged_at = item["access_token"] or prev["access_token"]
+            merged_rt = item["refresh_token"] or prev["refresh_token"]
+            if validate_credential_pair(merged_at, merged_rt):
+                merged_at = item["access_token"]
+                merged_rt = item["refresh_token"]
+            dedup_map[phone] = {
+                "phone": phone,
+                "access_token": merged_at,
+                "refresh_token": merged_rt,
+                "remark": item["remark"] or prev["remark"],
+                "enabled": item["enabled"] if item["enabled"] is not None else prev["enabled"],
+            }
+        else:
+            dedup_order.append(phone)
+            dedup_map[phone] = item
+
+    valid_items = [dedup_map[k] for k in dedup_order] if deduplicate else raw_valid_items
+    return {
+        "detected_format": detected_format or "自动识别",
+        "items": valid_items,
+        "errors": errors,
+        "duplicate_count": duplicate_count if deduplicate else 0,
+    }
+
+
+def parse_credential_lines(raw_text: str) -> tuple:
+    """解析多格式导入文本，返回 (合法账号列表, 错误明细列表)（向后兼容旧接口）。"""
+    parsed = parse_credential_payload(raw_text, deduplicate=False)
+    return parsed["items"], parsed["errors"]
+
+
+def _escape_csv_cell(val: str) -> str:
+    """防御 Excel / WPS 表格公式注入，仅对危险首字符补充单引号前缀。"""
+    text = str(val or "")
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+def _yaml_quote(val: str) -> str:
+    """安全序列化单个 YAML 字符串字段（使用标准 JSON 双引号转义，兼容所有 YAML 1.2 解析器）。"""
+    return json.dumps(str(val or ""), ensure_ascii=False)
+
+
+def _format_delimited_remark(val: str, sep: str) -> str:
+    """清理单行分隔格式中的备注，避免备注内包含分隔符或换行破坏列结构。"""
+    text = _clean_import_remark(val).replace("\r", " ").replace("\n", " ")
+    if sep:
+        text = text.replace(sep, " ")
+    return text.strip()
 
 
 def _is_transient_replace_error(exc: OSError) -> bool:
@@ -749,6 +1421,7 @@ class PanelStore:
         remark: str = "",
         enabled: bool = True,
         source: str = "sms",
+        explicit_enabled=None,
     ) -> dict:
         """新增或更新单个账号凭据（保留历史统计字段，换发新凭据时自动清除旧失效状态）。"""
         key = _validate_account_key(phone)
@@ -788,12 +1461,17 @@ class PanelStore:
                 next_status = old_status or "pending"
                 next_message = str(old.get("last_message") or "刚导入，尚未运行")
 
+            if explicit_enabled is not None:
+                final_enabled = bool(explicit_enabled)
+            else:
+                final_enabled = bool(enabled) if not old else bool(old.get("enabled", True))
+
             vault[key] = {
                 "phone": key,
                 "access_token": clean_at,
                 "refresh_token": clean_rt,
                 "updated": now_min,
-                "enabled": bool(enabled) if not old else bool(old.get("enabled", True)),
+                "enabled": final_enabled,
                 "remark": clean_remark if clean_remark else str(old.get("remark") or ""),
                 "source": source,
                 "added_at": old.get("added_at") or now_str(),
@@ -887,6 +1565,192 @@ class PanelStore:
         """返回全部账号的脱敏视图列表。"""
         vault = self.load_vault()
         return [self._serialize_account_public(k, v) for k, v in vault.items() if isinstance(v, dict)]
+
+    def export_accounts_credentials(
+        self,
+        fmt: str = "lines",
+        scope: str = "all",
+        account_ids=None,
+        rt_only: bool = False,
+        include_remark: bool = True,
+    ) -> dict:
+        """按指定格式与筛选范围导出账号明文凭据（仅供已鉴权导出接口显式触发）。"""
+        fmt_key = str(fmt or "lines").strip().lower()
+        if fmt_key not in CREDENTIAL_EXPORT_FORMATS:
+            raise ValueError(f"不支持的导出格式：{fmt_key}")
+        scope_key = str(scope or "all").strip().lower()
+        if scope_key not in ("all", "enabled", "healthy", "selected"):
+            raise ValueError(f"不支持的导出范围：{scope_key}")
+
+        selected_set = None
+        if scope_key == "selected":
+            if not isinstance(account_ids, (list, tuple, set)):
+                raise ValueError("按勾选导出时必须提供账号标识列表")
+            selected_set = {str(x).strip() for x in account_ids if str(x).strip()}
+            if not selected_set:
+                raise ValueError("请先勾选至少 1 个需要导出的账号")
+
+        vault = self.load_vault()
+        rows = []
+        for key, ent in vault.items():
+            if not isinstance(ent, dict):
+                continue
+            pub = self._serialize_account_public(key, ent)
+            if scope_key == "enabled" and not pub["enabled"]:
+                continue
+            if scope_key == "healthy" and pub["health"] != "healthy":
+                continue
+            if scope_key == "selected" and key not in selected_set:
+                continue
+            at = "" if rt_only else str(ent.get("access_token") or "").strip()
+            rt = str(ent.get("refresh_token") or "").strip()
+            if not at and not rt:
+                continue
+            rows.append(
+                {
+                    "phone": key,
+                    "access_token": at,
+                    "refresh_token": rt,
+                    "remark": str(ent.get("remark") or ""),
+                    "enabled": bool(ent.get("enabled", True)),
+                    "source": str(ent.get("source") or "manual"),
+                    "updated": str(ent.get("updated") or ""),
+                    "health": pub["health"],
+                    "health_label": pub["health_label"],
+                    "at_exp": pub["at_meta"]["exp_str"],
+                    "rt_exp": pub["rt_meta"]["exp_str"],
+                }
+            )
+
+        if not rows:
+            raise ValueError("当前筛选范围内没有可导出的有效账号凭据")
+
+        meta = CREDENTIAL_EXPORT_FORMATS[fmt_key]
+        stamp = now_shanghai().strftime("%Y%m%d-%H%M%S")
+        filename = f"workbuddy-accounts-{fmt_key}-{stamp}.{meta['ext']}"
+        bom_prefix = ""
+
+        if fmt_key == "lines":
+            out_lines = []
+            for r in rows:
+                if rt_only:
+                    line = f"{r['phone']}:{r['refresh_token']}"
+                else:
+                    line = f"{r['phone']}:{r['access_token']}:{r['refresh_token']}"
+                    if include_remark and r["remark"]:
+                        clean_rm = _format_delimited_remark(r["remark"], ":")
+                        if clean_rm:
+                            line += f":{clean_rm}"
+                out_lines.append(line)
+            content = "\n".join(out_lines) + "\n"
+        elif fmt_key == "env":
+            joined = "@".join(
+                (
+                    f"{r['phone']}:{r['refresh_token']}"
+                    if rt_only
+                    else f"{r['phone']}:{r['access_token']}:{r['refresh_token']}"
+                )
+                for r in rows
+            )
+            content = f'WORKBUDDY_REFRESH_TOKEN="{joined}"\n'
+        elif fmt_key == "json":
+            payload = {
+                "format": "workbuddy-checkin-panel",
+                "version": 1,
+                "exported_at": now_str(),
+                "count": len(rows),
+                "accounts": [
+                    {
+                        "phone": r["phone"],
+                        "access_token": r["access_token"],
+                        "refresh_token": r["refresh_token"],
+                        "remark": r["remark"] if include_remark else "",
+                        "enabled": r["enabled"],
+                        "source": r["source"],
+                        "updated": r["updated"],
+                    }
+                    for r in rows
+                ],
+            }
+            content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        elif fmt_key == "vault":
+            payload = {}
+            for r in rows:
+                payload[r["phone"]] = {
+                    "access_token": r["access_token"],
+                    "refresh_token": r["refresh_token"],
+                    "remark": r["remark"] if include_remark else "",
+                    "enabled": r["enabled"],
+                    "updated": r["updated"],
+                }
+            content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        elif fmt_key in ("csv", "tsv"):
+            delim = "," if fmt_key == "csv" else "\t"
+            buf = io.StringIO()
+            writer = csv.writer(buf, delimiter=delim, lineterminator="\n")
+            writer.writerow(
+                ["phone", "access_token", "refresh_token", "remark", "enabled", "health", "at_exp", "rt_exp"]
+            )
+            for r in rows:
+                rm_val = r["remark"] if include_remark else ""
+                if fmt_key == "csv":
+                    rm_val = _escape_csv_cell(rm_val)
+                writer.writerow(
+                    [
+                        r["phone"],
+                        r["access_token"],
+                        r["refresh_token"],
+                        rm_val,
+                        "true" if r["enabled"] else "false",
+                        r["health_label"],
+                        r["at_exp"],
+                        r["rt_exp"],
+                    ]
+                )
+            content = buf.getvalue()
+            if fmt_key == "csv":
+                bom_prefix = "\ufeff"
+        elif fmt_key == "dash4":
+            out_lines = []
+            for r in rows:
+                cols = [r["phone"], r["access_token"], r["refresh_token"]]
+                if include_remark and r["remark"]:
+                    cols.append(_format_delimited_remark(r["remark"], "----"))
+                out_lines.append("----".join(cols))
+            content = "\n".join(out_lines) + "\n"
+        elif fmt_key == "pipe":
+            out_lines = []
+            for r in rows:
+                cols = [r["phone"], r["access_token"], r["refresh_token"]]
+                if include_remark and r["remark"]:
+                    cols.append(_format_delimited_remark(r["remark"], "|"))
+                out_lines.append("|".join(cols))
+            content = "\n".join(out_lines) + "\n"
+        elif fmt_key == "yaml":
+            y_lines = [
+                "# WorkBuddy 自动签到管理面板 · 账号凭据导出清单",
+                f"# 导出时间：{now_str()}",
+                "accounts:",
+            ]
+            for r in rows:
+                y_lines.append(f"  - phone: {_yaml_quote(r['phone'])}")
+                y_lines.append(f"    access_token: {_yaml_quote(r['access_token'])}")
+                y_lines.append(f"    refresh_token: {_yaml_quote(r['refresh_token'])}")
+                y_lines.append(f"    remark: {_yaml_quote(r['remark'] if include_remark else '')}")
+                y_lines.append(f"    enabled: {'true' if r['enabled'] else 'false'}")
+            content = "\n".join(y_lines) + "\n"
+        else:
+            raise ValueError(f"不支持的导出格式：{fmt_key}")
+
+        return {
+            "format": fmt_key,
+            "format_label": meta["label"],
+            "filename": filename,
+            "mime": meta["mime"],
+            "count": len(rows),
+            "content": content,
+            "download_bytes": (bom_prefix + content).encode("utf-8"),
+        }
 
     def prepare_engine_state(self, target_phone: str = "") -> list:
         """在执行签到前，把本次要运行的账号同步到引擎隔离状态目录。"""

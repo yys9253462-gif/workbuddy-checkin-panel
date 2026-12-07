@@ -4,7 +4,7 @@
 
   const PAGE_META = {
     overview: ["总览仪表盘", "多账号资产全景、北京时间调度轨道与最新执行流水"],
-    accounts: ["账号与凭据", "在线短信验证码接入、单账号续期、启用暂停与批量导入"],
+    accounts: ["账号与凭据", "在线短信验证码接入、单账号续期、多格式导入导出与批量管理"],
     schedule: ["定时与策略", "可视化 24 小时北京时间节点编排与任务策略调优"],
     logs: ["执行日志", "语法高亮脱敏日志终端、关键字高亮筛选与运行中实时追踪"],
     system: ["推送与系统", "多通道故障通知、上游国内版引擎更新与访问安全"],
@@ -80,6 +80,84 @@
     paused: 3,
   };
 
+  // 全格式凭证导出配置（与后端 CREDENTIAL_EXPORT_FORMATS 严格一致）
+  const EXPORT_FORMAT_DEFS = [
+    {
+      id: "lines",
+      name: "标准冒号行",
+      ext: ".txt",
+      desc: "手机号:AT:RT，上游脚本与面板通用",
+      defaultRemark: false,
+      allowRemark: true,
+    },
+    {
+      id: "env",
+      name: "环境变量单行",
+      ext: ".env",
+      desc: "单行 @ 拼接，适配上游环境变量",
+      defaultRemark: false,
+      allowRemark: false,
+    },
+    {
+      id: "json",
+      name: "完整备份 JSON",
+      ext: ".json",
+      desc: "跨机无损迁移首选，含备注与启停状态",
+      defaultRemark: true,
+      allowRemark: true,
+    },
+    {
+      id: "vault",
+      name: "上游引擎字典",
+      ext: ".json",
+      desc: "兼容 wb_refresh_tokens.json 字典结构",
+      defaultRemark: true,
+      allowRemark: true,
+    },
+    {
+      id: "csv",
+      name: "Excel 表格 CSV",
+      ext: ".csv",
+      desc: "带 UTF-8 签名，Excel 打开中文不乱码",
+      defaultRemark: true,
+      allowRemark: true,
+    },
+    {
+      id: "tsv",
+      name: "制表符 TSV",
+      ext: ".tsv",
+      desc: "Tab 分列，适合直接粘贴到在线表格",
+      defaultRemark: true,
+      allowRemark: true,
+    },
+    {
+      id: "dash4",
+      name: "四横杠分隔",
+      ext: ".txt",
+      desc: "手机号----AT----RT----备注 通用格式",
+      defaultRemark: true,
+      allowRemark: true,
+    },
+    {
+      id: "pipe",
+      name: "竖线分隔",
+      ext: ".txt",
+      desc: "手机号|AT|RT|备注 简洁脚本格式",
+      defaultRemark: true,
+      allowRemark: true,
+    },
+    {
+      id: "yaml",
+      name: "结构化 YAML",
+      ext: ".yaml",
+      desc: "易读易审阅的清单配置，保留备注状态",
+      defaultRemark: true,
+      allowRemark: true,
+    },
+  ];
+
+  const MAX_IMPORT_FILE_BYTES = Math.floor(1.8 * 1024 * 1024);
+
   const state = {
     tab: "overview",
     overview: null,
@@ -104,6 +182,9 @@
     accountSort: "priority",
     selectedAccountIds: new Set(),
     batchBusy: false,
+    importFilename: "",
+    exportScope: "all",
+    exportFormat: "lines",
     trendItems: [],
     liveTimer: null,
     overviewTimer: null,
@@ -483,6 +564,57 @@
       throw err;
     }
     return data;
+  }
+
+  async function apiDownload(url, body, fallbackFilename) {
+    let resp;
+    try {
+      resp = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "X-Requested-With": "fetch",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body || {}),
+      });
+    } catch (_) {
+      throw new Error("无法连接到面板服务，请检查网络或确认服务是否正在重启");
+    }
+    if (resp.status === 401) {
+      enterLoginView("登录态已过期，请重新输入管理员密码");
+      const err = new Error("未登录");
+      err.status = 401;
+      throw err;
+    }
+    if (!resp.ok) {
+      let msg = "导出失败（状态码 " + resp.status + "）";
+      try {
+        const errData = await resp.json();
+        if (errData && errData.message) msg = errData.message;
+      } catch (_) {
+        // 忽略非 JSON 错误体
+      }
+      const err = new Error(msg);
+      err.status = resp.status;
+      throw err;
+    }
+    const cd = resp.headers.get("Content-Disposition") || "";
+    const match = cd.match(/filename="?([^";\r\n]+)"?/i);
+    const filename = (match && match[1]) ? match[1] : (fallbackFilename || "workbuddy-accounts.txt");
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
+    }
+    return filename;
   }
 
   function enterLoginView(errMsg) {
@@ -1247,6 +1379,7 @@
     const cntEl = $("acc-selected-count");
     const enableBtn = $("btn-batch-enable");
     const pauseBtn = $("btn-batch-pause");
+    const exportBtn = $("btn-batch-export");
     const clearBtn = $("btn-batch-clear");
     if (!bar) return;
 
@@ -1267,7 +1400,379 @@
     if (cntEl) cntEl.textContent = "已选 " + totalSelected + " 个账号";
     if (enableBtn) enableBtn.disabled = totalSelected === 0 || state.batchBusy;
     if (pauseBtn) pauseBtn.disabled = totalSelected === 0 || state.batchBusy;
+    if (exportBtn) exportBtn.disabled = totalSelected === 0 || state.batchBusy;
     if (clearBtn) clearBtn.classList.toggle("hidden", totalSelected === 0);
+  }
+
+  // ---------------- 全格式导入与导出辅助逻辑 ----------------
+
+  function resetImportPreview() {
+    const box = $("import-preview-box");
+    const list = $("import-preview-list");
+    const errBox = $("import-preview-errors");
+    if (box) box.classList.add("hidden");
+    if (list) list.innerHTML = "";
+    if (errBox) {
+      errBox.innerHTML = "";
+      errBox.classList.add("hidden");
+    }
+  }
+
+  function updateImportFileIndicator() {
+    const metaEl = $("import-file-meta");
+    const clearBtn = $("btn-import-clear-file");
+    const rawVal = ($("import-raw") && $("import-raw").value) || "";
+    if (state.importFilename) {
+      if (metaEl) metaEl.textContent = "已载入文件：" + state.importFilename + "（" + rawVal.length + " 字符）";
+      if (clearBtn) clearBtn.classList.remove("hidden");
+    } else {
+      if (metaEl) metaEl.textContent = "支持 .txt / .json / .csv / .tsv / .env / .yaml / .ini / .jsonl（上限 1.8 MB）";
+      if (clearBtn) clearBtn.classList.toggle("hidden", !rawVal.trim());
+    }
+  }
+
+  function renderImportPreview(data) {
+    const box = $("import-preview-box");
+    const fmtEl = $("import-preview-format");
+    const statsEl = $("import-preview-stats");
+    const listEl = $("import-preview-list");
+    const errEl = $("import-preview-errors");
+    if (!box || !listEl) return;
+
+    const preview = Array.isArray(data.preview) ? data.preview : [];
+    const errs = Array.isArray(data.errors) ? data.errors : [];
+    if (fmtEl) fmtEl.textContent = "已识别：" + (data.detected_format || "自动识别");
+    if (statsEl) {
+      const parts = ["有效 " + (data.valid_count || preview.length) + " 条"];
+      if (data.create_count) parts.push("新增 " + data.create_count);
+      if (data.update_count) parts.push("更新 " + data.update_count);
+      if (data.skip_count) parts.push("跳过 " + data.skip_count);
+      if (data.duplicate_count) parts.push("批内合并 " + data.duplicate_count);
+      if (errs.length) parts.push("拦截 " + errs.length);
+      statsEl.textContent = parts.join(" · ");
+    }
+
+    const actionBadge = {
+      create: ["新增", "badge-ok"],
+      update: ["覆盖更新", "badge-info"],
+      skip: ["跳过已有", "badge-muted"],
+    };
+    listEl.innerHTML = preview.map((item) => {
+      const meta = actionBadge[item.action] || ["导入", "badge-info"];
+      const tokDesc = (item.has_at && item.has_rt)
+        ? "AT + RT"
+        : (item.has_rt ? "仅 RT" : "仅 AT");
+      const expStr = item.rt_exp ? ("RT 至 " + item.rt_exp.slice(0, 10)) : (item.at_exp ? ("AT 至 " + item.at_exp.slice(0, 10)) : "");
+      const remarkHtml = item.remark ? '<span class="muted">· ' + escapeHtml(item.remark) + "</span>" : "";
+      const stateHtml = item.enabled === false ? '<span class="badge badge-muted">导入为暂停</span>' : "";
+      return (
+        '<div class="import-preview-item">'
+        + '<div class="import-preview-left">'
+        + '<span class="import-preview-phone">' + escapeHtml(item.masked_phone) + "</span>"
+        + '<span class="badge ' + meta[1] + '">' + meta[0] + "</span>"
+        + stateHtml
+        + remarkHtml
+        + "</div>"
+        + '<div class="import-preview-right">' + escapeHtml(tokDesc + (expStr ? " · " + expStr : "")) + "</div>"
+        + "</div>"
+      );
+    }).join("");
+
+    if (errEl) {
+      if (errs.length) {
+        errEl.innerHTML = errs.slice(0, 8).map((e) => "<div>× " + escapeHtml(e) + "</div>").join("")
+          + (errs.length > 8 ? "<div>... 另有 " + (errs.length - 8) + " 条异常未展开</div>" : "");
+        errEl.classList.remove("hidden");
+      } else {
+        errEl.innerHTML = "";
+        errEl.classList.add("hidden");
+      }
+    }
+    box.classList.remove("hidden");
+  }
+
+  async function runImportPreview(btn) {
+    const fb = $("import-feedback");
+    const rawText = ($("import-raw") && $("import-raw").value) || "";
+    if (fb) fb.classList.add("hidden");
+    resetImportPreview();
+    if (!rawText.trim()) {
+      if (fb) {
+        fb.className = "alert alert-danger";
+        fb.textContent = "请先粘贴凭据内容或选择本地文件";
+        fb.classList.remove("hidden");
+      }
+      if ($("import-raw")) $("import-raw").focus();
+      return;
+    }
+    try {
+      await withBusyButton(btn || $("btn-import-preview"), "识别预检中...", async () => {
+        const res = await api("/api/accounts/import", {
+          method: "POST",
+          body: {
+            raw_text: rawText,
+            filename: state.importFilename || "",
+            remark: ($("import-remark") && $("import-remark").value.trim()) || "",
+            conflict_mode: ($("import-conflict-mode") && $("import-conflict-mode").value) || "merge",
+            dry_run: true,
+          },
+        });
+        renderImportPreview(res);
+      });
+    } catch (e) {
+      if (fb) {
+        fb.className = "alert alert-danger";
+        fb.textContent = e.message;
+        fb.classList.remove("hidden");
+      }
+      if (e && e.data && Array.isArray(e.data.errors) && e.data.errors.length) {
+        renderImportPreview({
+          detected_format: e.data.detected_format || "未识别有效项",
+          valid_count: 0,
+          preview: [],
+          errors: e.data.errors,
+        });
+      }
+    }
+  }
+
+  function loadImportFile(file) {
+    const fb = $("import-feedback");
+    if (!file) return;
+    if (fb) fb.classList.add("hidden");
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      if (fb) {
+        fb.className = "alert alert-danger";
+        fb.textContent = "文件超过 1.8 MB 上限，请拆分后分批导入";
+        fb.classList.remove("hidden");
+      }
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === "string" ? reader.result : "";
+      if ($("import-raw")) $("import-raw").value = content;
+      state.importFilename = file.name || "";
+      updateImportFileIndicator();
+      runImportPreview($("btn-import-preview"));
+    };
+    reader.onerror = () => {
+      if (fb) {
+        fb.className = "alert alert-danger";
+        fb.textContent = "读取本地文件失败，请确认文件为纯文本编码";
+        fb.classList.remove("hidden");
+      }
+    };
+    reader.readAsText(file, "utf-8");
+  }
+
+  function getExportScopeCounts() {
+    const accounts = (state.overview && state.overview.accounts) || [];
+    const selectedValid = accounts.filter((a) => state.selectedAccountIds.has(String(a.id))).length;
+    return {
+      all: accounts.length,
+      selected: selectedValid,
+      enabled: accounts.filter((a) => a.enabled).length,
+      healthy: accounts.filter((a) => a.health === "healthy").length,
+    };
+  }
+
+  function buildExportSample(fmt, rtOnly, includeRemark) {
+    const p = "138****11";
+    const at = rtOnly ? "" : "eyJ...访问令牌...";
+    const rt = "eyJ...刷新令牌...";
+    const rm = includeRemark ? "主力满级号" : "";
+    if (fmt === "lines") {
+      if (rtOnly) return p + ":" + rt;
+      return rm ? (p + ":" + at + ":" + rt + ":" + rm) : (p + ":" + at + ":" + rt);
+    }
+    if (fmt === "env") {
+      const one = rtOnly ? (p + ":" + rt) : (p + ":" + at + ":" + rt);
+      return 'WORKBUDDY_REFRESH_TOKEN="' + one + "@188****22:...\"";
+    }
+    if (fmt === "json") {
+      return JSON.stringify(
+        {
+          format: "workbuddy-checkin-panel",
+          accounts: [{ phone: p, access_token: at, refresh_token: rt, remark: rm, enabled: true }],
+        },
+        null,
+        2
+      );
+    }
+    if (fmt === "vault") {
+      const obj = {};
+      obj[p] = { access_token: at, refresh_token: rt, remark: rm, enabled: true };
+      return JSON.stringify(obj, null, 2);
+    }
+    if (fmt === "csv") {
+      return "phone,access_token,refresh_token,remark,enabled,health,at_exp,rt_exp\n"
+        + [p, at, rt, rm, "true", "正常", "2026-12-30 12:00", "2027-01-05 12:00"].join(",");
+    }
+    if (fmt === "tsv") {
+      return "phone\taccess_token\trefresh_token\tremark\tenabled\n"
+        + [p, at, rt, rm, "true"].join("\t");
+    }
+    if (fmt === "dash4") {
+      const cols = [p, at, rt];
+      if (rm) cols.push(rm);
+      return cols.join("----");
+    }
+    if (fmt === "pipe") {
+      const cols = [p, at, rt];
+      if (rm) cols.push(rm);
+      return cols.join("|");
+    }
+    if (fmt === "yaml") {
+      return "accounts:\n  - phone: \"" + p + "\"\n    access_token: \"" + at + "\"\n    refresh_token: \"" + rt + "\"\n    remark: \"" + rm + "\"\n    enabled: true";
+    }
+    return "";
+  }
+
+  function renderExportFormatGrid() {
+    const grid = $("export-format-grid");
+    if (!grid) return;
+    grid.innerHTML = EXPORT_FORMAT_DEFS.map((f) => {
+      const active = f.id === state.exportFormat;
+      return (
+        '<button type="button" class="export-fmt-card' + (active ? " is-active" : "") + '" data-export-fmt="' + f.id + '" role="radio" aria-checked="' + (active ? "true" : "false") + '">'
+        + '<div class="export-fmt-top">'
+        + '<span class="export-fmt-name">' + escapeHtml(f.name) + "</span>"
+        + '<span class="export-fmt-ext">' + escapeHtml(f.ext) + "</span>"
+        + "</div>"
+        + '<div class="export-fmt-desc">' + escapeHtml(f.desc) + "</div>"
+        + "</button>"
+      );
+    }).join("");
+  }
+
+  function syncExportFormatOptions(resetRemarkDefault) {
+    const def = EXPORT_FORMAT_DEFS.find((x) => x.id === state.exportFormat) || EXPORT_FORMAT_DEFS[0];
+    const remarkCb = $("export-include-remark");
+    const remarkWrap = $("export-remark-option-wrap");
+    const remarkLbl = $("export-remark-option-label");
+    const rtOnlyCb = $("export-rt-only");
+    const sampleEl = $("export-sample-code");
+
+    if (remarkCb && remarkWrap) {
+      if (!def.allowRemark) {
+        remarkCb.checked = false;
+        remarkCb.disabled = true;
+        remarkWrap.classList.add("is-disabled");
+        if (remarkLbl) remarkLbl.textContent = "当前格式为上游纯净环境变量，自动省略备注以防解析冲突";
+      } else {
+        remarkCb.disabled = false;
+        remarkWrap.classList.remove("is-disabled");
+        if (resetRemarkDefault) {
+          remarkCb.checked = Boolean(def.defaultRemark);
+        }
+        if (remarkLbl) {
+          remarkLbl.textContent = def.id === "lines"
+            ? "在行尾附带第 4 段备注（仅本面板导入可识别；给上游脚本用建议不勾）"
+            : "保留账号备注信息";
+        }
+      }
+    }
+    if (sampleEl) {
+      sampleEl.textContent = buildExportSample(
+        def.id,
+        Boolean(rtOnlyCb && rtOnlyCb.checked),
+        Boolean(remarkCb && remarkCb.checked && def.allowRemark)
+      );
+    }
+  }
+
+  function updateExportScopeView() {
+    const counts = getExportScopeCounts();
+    const selBtn = $("btn-export-scope-selected");
+    if (state.exportScope === "selected" && counts.selected === 0) {
+      state.exportScope = "all";
+    }
+    document.querySelectorAll("#export-scope-group [data-export-scope]").forEach((btn) => {
+      const sc = btn.dataset.exportScope;
+      const cntEl = btn.querySelector("[data-exp-cnt]");
+      if (cntEl) cntEl.textContent = String(counts[sc] || 0);
+      const isActive = sc === state.exportScope;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-checked", isActive ? "true" : "false");
+    });
+    if (selBtn) selBtn.disabled = counts.selected === 0;
+
+    const currentCnt = counts[state.exportScope] || 0;
+    const hint = $("export-scope-hint");
+    if (hint) {
+      hint.textContent = currentCnt > 0
+        ? ("预计导出 " + currentCnt + " 个账号")
+        : "当前筛选范围暂无可导出账号";
+    }
+    const copyBtn = $("btn-export-copy");
+    const dlBtn = $("btn-export-download");
+    if (copyBtn) copyBtn.disabled = currentCnt === 0;
+    if (dlBtn) dlBtn.disabled = currentCnt === 0;
+  }
+
+  function openExportModal(preferredScope) {
+    const accounts = (state.overview && state.overview.accounts) || [];
+    if (!accounts.length) {
+      showToast("当前账号保险库为空，暂无可导出的凭据", true);
+      return;
+    }
+    const counts = getExportScopeCounts();
+    if (preferredScope === "selected" && counts.selected > 0) {
+      state.exportScope = "selected";
+    } else if (!preferredScope) {
+      state.exportScope = counts.selected > 0 ? "selected" : "all";
+    } else {
+      state.exportScope = preferredScope;
+    }
+    if ($("export-feedback")) $("export-feedback").classList.add("hidden");
+    if ($("export-rt-only")) $("export-rt-only").checked = false;
+    renderExportFormatGrid();
+    updateExportScopeView();
+    syncExportFormatOptions(true);
+    openModal("modal-export", $("btn-export-download"));
+  }
+
+  async function runExportAction(mode, btn) {
+    const fb = $("export-feedback");
+    if (fb) fb.classList.add("hidden");
+    const def = EXPORT_FORMAT_DEFS.find((x) => x.id === state.exportFormat) || EXPORT_FORMAT_DEFS[0];
+    const rtOnly = Boolean($("export-rt-only") && $("export-rt-only").checked);
+    const includeRemark = Boolean($("export-include-remark") && $("export-include-remark").checked && def.allowRemark);
+    const payload = {
+      format: def.id,
+      scope: state.exportScope,
+      account_ids: state.exportScope === "selected" ? Array.from(state.selectedAccountIds) : [],
+      rt_only: rtOnly,
+      include_remark: includeRemark,
+      download: mode === "download",
+    };
+
+    const otherBtn = mode === "download" ? $("btn-export-copy") : $("btn-export-download");
+    setModalBusy(true);
+    if (otherBtn) otherBtn.disabled = true;
+    try {
+      await withBusyButton(btn, mode === "download" ? "生成文件中..." : "正在复制...", async () => {
+        if (mode === "download") {
+          const fname = await apiDownload("/api/accounts/export", payload, "workbuddy-accounts" + def.ext);
+          showToast("已开始下载凭据文件：" + fname);
+        } else {
+          const res = await api("/api/accounts/export", { method: "POST", body: payload });
+          await copyTextSafe(res.content || "");
+          showToast("已复制 " + res.count + " 个账号凭据（" + def.name + "），请妥善保管");
+        }
+      });
+      setModalBusy(false);
+      updateExportScopeView();
+    } catch (e) {
+      setModalBusy(false);
+      updateExportScopeView();
+      if (fb) {
+        fb.className = "alert alert-danger";
+        fb.textContent = e.message;
+        fb.classList.remove("hidden");
+      }
+    }
   }
 
   function renderAccountsManage(accounts) {
@@ -1281,7 +1786,7 @@
     if (!accounts.length) {
       if (summaryEl) summaryEl.textContent = "";
       updateBatchBar([]);
-      wrap.innerHTML = '<div class="empty-box"><div>当前账号保险库为空，请使用「短信验证码登录添加」或「批量粘贴导入」加入账号。</div></div>';
+      wrap.innerHTML = '<div class="empty-box"><div>当前账号保险库为空，请使用「短信验证码登录添加」或「导入凭据」加入账号。</div></div>';
       return;
     }
 
@@ -2094,6 +2599,7 @@
         return;
       }
       const otherBtn = targetEnabled ? $("btn-batch-pause") : $("btn-batch-enable");
+      const exportBtn = $("btn-batch-export");
       const clearBtn = $("btn-batch-clear");
       const checkAll = $("acc-select-all");
       let okCnt = 0;
@@ -2103,6 +2609,7 @@
         await withBusyButton(btn, targetEnabled ? "批量启用中..." : "批量暂停中...", async () => {
           state.batchBusy = true;
           if (otherBtn) otherBtn.disabled = true;
+          if (exportBtn) exportBtn.disabled = true;
           if (clearBtn) clearBtn.disabled = true;
           if (checkAll) checkAll.disabled = true;
           document.querySelectorAll("#accounts-manage-list [data-acc-select]").forEach((el) => {
@@ -2142,6 +2649,7 @@
     };
     $("btn-batch-enable").onclick = () => runBatchToggle(true, $("btn-batch-enable"));
     $("btn-batch-pause").onclick = () => runBatchToggle(false, $("btn-batch-pause"));
+    $("btn-batch-export").onclick = () => openExportModal("selected");
 
     // 令牌到期预警横幅快捷按钮
     $("btn-expiry-refresh-all").onclick = () => triggerRun("refresh", "", $("btn-expiry-refresh-all"));
@@ -2184,8 +2692,106 @@
     };
     $("btn-open-import-modal").onclick = () => {
       $("import-feedback").classList.add("hidden");
+      resetImportPreview();
+      updateImportFileIndicator();
       openModal("modal-import", $("import-raw"));
     };
+    $("btn-open-export-modal").onclick = () => openExportModal();
+
+    // 导入弹窗：文件选择、拖拽上传、清空与预检
+    const dropzone = $("import-dropzone");
+    const fileInput = $("import-file-input");
+    if ($("btn-import-choose-file") && fileInput) {
+      $("btn-import-choose-file").onclick = (ev) => {
+        ev.stopPropagation();
+        fileInput.click();
+      };
+    }
+    if ($("btn-import-clear-file")) {
+      $("btn-import-clear-file").onclick = (ev) => {
+        ev.stopPropagation();
+        state.importFilename = "";
+        if ($("import-raw")) $("import-raw").value = "";
+        if (fileInput) fileInput.value = "";
+        if ($("import-feedback")) $("import-feedback").classList.add("hidden");
+        resetImportPreview();
+        updateImportFileIndicator();
+      };
+    }
+    if (dropzone && fileInput) {
+      dropzone.onclick = () => fileInput.click();
+      dropzone.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          fileInput.click();
+        }
+      });
+      dropzone.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        dropzone.classList.add("is-dragover");
+      });
+      dropzone.addEventListener("dragleave", () => {
+        dropzone.classList.remove("is-dragover");
+      });
+      dropzone.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        dropzone.classList.remove("is-dragover");
+        const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (f) loadImportFile(f);
+      });
+      fileInput.addEventListener("change", () => {
+        const f = fileInput.files && fileInput.files[0];
+        if (f) loadImportFile(f);
+      });
+    }
+    if ($("import-raw")) {
+      $("import-raw").addEventListener("input", () => {
+        resetImportPreview();
+        updateImportFileIndicator();
+      });
+    }
+    if ($("import-conflict-mode")) {
+      $("import-conflict-mode").addEventListener("change", () => {
+        if ($("import-preview-box") && !$("import-preview-box").classList.contains("hidden")) {
+          runImportPreview($("btn-import-preview"));
+        }
+      });
+    }
+    if ($("btn-import-preview")) {
+      $("btn-import-preview").onclick = () => runImportPreview($("btn-import-preview"));
+    }
+
+    // 导出弹窗：范围切换、格式切换、选项联动、复制与下载
+    document.querySelectorAll("#export-scope-group [data-export-scope]").forEach((btn) => {
+      btn.onclick = () => {
+        if (btn.disabled) return;
+        state.exportScope = btn.dataset.exportScope || "all";
+        updateExportScopeView();
+      };
+    });
+    if ($("export-format-grid")) {
+      $("export-format-grid").addEventListener("click", (ev) => {
+        const card = ev.target.closest("[data-export-fmt]");
+        if (!card) return;
+        const fmt = card.dataset.exportFmt;
+        if (!fmt || fmt === state.exportFormat) return;
+        state.exportFormat = fmt;
+        renderExportFormatGrid();
+        syncExportFormatOptions(true);
+      });
+    }
+    if ($("export-rt-only")) {
+      $("export-rt-only").addEventListener("change", () => syncExportFormatOptions(false));
+    }
+    if ($("export-include-remark")) {
+      $("export-include-remark").addEventListener("change", () => syncExportFormatOptions(false));
+    }
+    if ($("btn-export-copy")) {
+      $("btn-export-copy").onclick = () => runExportAction("copy", $("btn-export-copy"));
+    }
+    if ($("btn-export-download")) {
+      $("btn-export-download").onclick = () => runExportAction("download", $("btn-export-download"));
+    }
 
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
       btn.onclick = () => closeModal(btn.dataset.closeModal);
@@ -2391,13 +2997,9 @@
       const fb = $("import-feedback");
       const rawText = $("import-raw").value;
       fb.classList.add("hidden");
-      const validLines = rawText
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter((s) => s && !s.startsWith("#"));
-      if (!validLines.length) {
+      if (!rawText.trim()) {
         fb.className = "alert alert-danger";
-        fb.textContent = "请至少粘贴一条非注释凭据记录";
+        fb.textContent = "请至少粘贴凭据内容或选择一个本地凭据文件";
         fb.classList.remove("hidden");
         $("import-raw").focus();
         return;
@@ -2409,12 +3011,19 @@
             method: "POST",
             body: {
               raw_text: rawText,
+              filename: state.importFilename || "",
               remark: $("import-remark").value.trim(),
+              conflict_mode: ($("import-conflict-mode") && $("import-conflict-mode").value) || "merge",
+              dry_run: false,
             },
           });
           showToast(res.message || "导入成功");
           $("import-raw").value = "";
           $("import-remark").value = "";
+          state.importFilename = "";
+          if ($("import-file-input")) $("import-file-input").value = "";
+          resetImportPreview();
+          updateImportFileIndicator();
         });
         setModalBusy(false);
         closeModal("modal-import", true);
@@ -2424,6 +3033,14 @@
         fb.className = "alert alert-danger";
         fb.textContent = e.message;
         fb.classList.remove("hidden");
+        if (e && e.data && Array.isArray(e.data.errors) && e.data.errors.length) {
+          renderImportPreview({
+            detected_format: e.data.detected_format || "校验失败",
+            valid_count: 0,
+            preview: [],
+            errors: e.data.errors,
+          });
+        }
       }
     });
 

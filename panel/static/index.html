@@ -341,7 +341,7 @@
           <div class="action-bar">
             <div class="action-bar-info">
               <h3>国内版账号保险库</h3>
-              <p class="muted">凭据仅落盘于服务器受限目录（权限 0600），前端全程脱敏展示，绝不回传令牌明文。</p>
+              <p class="muted">凭据仅落盘于服务器受限目录（权限 0600），日常列表全程脱敏展示，仅在主动导出时按需生成。</p>
             </div>
             <div class="btn-group">
               <button id="btn-open-sms-modal" type="button" class="btn btn-primary">
@@ -350,7 +350,11 @@
               </button>
               <button id="btn-open-import-modal" type="button" class="btn btn-secondary">
                 <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                <span>批量粘贴导入</span>
+                <span>导入凭据</span>
+              </button>
+              <button id="btn-open-export-modal" type="button" class="btn btn-secondary">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span>导出凭据</span>
               </button>
             </div>
           </div>
@@ -388,6 +392,7 @@
             <div class="btn-group batch-actions">
               <button id="btn-batch-enable" type="button" class="btn btn-xs btn-secondary" disabled>批量启用</button>
               <button id="btn-batch-pause" type="button" class="btn btn-xs btn-ghost" disabled>批量暂停</button>
+              <button id="btn-batch-export" type="button" class="btn btn-xs btn-secondary" disabled>导出所选</button>
               <button id="btn-batch-clear" type="button" class="btn btn-xs btn-ghost hidden">取消选择</button>
             </div>
           </div>
@@ -684,31 +689,143 @@
     </div>
   </div>
 
-  <!-- 弹窗：批量导入凭据 -->
+  <!-- 弹窗：全格式导入凭据 -->
   <div id="modal-import" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-import-title">
-    <div class="modal-card" tabindex="-1">
+    <div class="modal-card modal-card-lg" tabindex="-1">
       <div class="modal-header">
         <div>
-          <h3 id="modal-import-title">批量手动导入凭据</h3>
-          <p class="muted">自动拦截新版客户端加密信封、反序令牌与非国内版签发域</p>
+          <h3 id="modal-import-title">全格式导入账号凭据</h3>
+          <p class="muted">支持文件上传或直接粘贴，自动识别多种格式并拦截加密信封与异常令牌</p>
         </div>
         <button type="button" class="btn-close" data-close-modal="modal-import" aria-label="关闭">×</button>
       </div>
       <form id="import-form" class="stack-md" novalidate>
+        <div id="import-dropzone" class="import-dropzone" tabindex="0" role="button" aria-label="选择或拖拽凭据文件到此处">
+          <input id="import-file-input" type="file" class="sr-only" accept=".txt,.json,.csv,.tsv,.env,.yaml,.yml,.ini,.conf,.log,.jsonl,.ndjson">
+          <div class="dropzone-main">
+            <svg class="ico dropzone-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9 15 12 12 15 15"/></svg>
+            <div class="dropzone-copy">
+              <strong>点击选择本地文件，或将凭据文件拖拽到此处</strong>
+              <span id="import-file-meta" class="muted">支持 .txt / .json / .csv / .tsv / .env / .yaml / .ini / .jsonl（上限 1.8 MB）</span>
+            </div>
+          </div>
+          <div class="btn-group dropzone-actions">
+            <button id="btn-import-choose-file" type="button" class="btn btn-xs btn-secondary">选择文件</button>
+            <button id="btn-import-clear-file" type="button" class="btn btn-xs btn-ghost hidden">清空内容</button>
+          </div>
+        </div>
+
+        <div class="format-chip-row" aria-label="支持的导入格式">
+          <span class="format-chip">手机号:AT:RT</span>
+          <span class="format-chip">WORKBUDDY_REFRESH_TOKEN</span>
+          <span class="format-chip">JSON / 保险库</span>
+          <span class="format-chip">CSV / Excel</span>
+          <span class="format-chip">TSV 制表符</span>
+          <span class="format-chip">---- 四横杠</span>
+          <span class="format-chip">| 竖线</span>
+          <span class="format-chip">YAML / INI / JSONL</span>
+        </div>
+
         <label class="field">
-          <span>凭据文本（每行一条：手机号:访问令牌:刷新令牌 或 访问令牌:刷新令牌）</span>
-          <textarea id="import-raw" rows="6" placeholder="每行粘贴一条凭据，空行与 # 注释行会自动忽略" required></textarea>
+          <span>凭据内容（自动识别格式，空行与 # 注释行会自动忽略）</span>
+          <textarea id="import-raw" rows="6" placeholder="可直接粘贴任意格式的凭据文本、JSON 备份、CSV/Excel 表格内容、环境变量行，或通过上方按钮导入本地文件" required></textarea>
         </label>
-        <label class="field">
-          <span>单账号备注（仅导入 1 条时生效，可选）</span>
-          <input id="import-remark" type="text" maxlength="40" placeholder="例如：迁移主力账号">
-        </label>
+
+        <div class="import-options-grid">
+          <label class="field">
+            <span>遇到已存在账号时</span>
+            <select id="import-conflict-mode">
+              <option value="merge">覆盖更新凭据与备注（推荐）</option>
+              <option value="skip">跳过已有账号（仅新增未导入号）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>单账号备注（仅导入 1 条时覆盖，可选）</span>
+            <input id="import-remark" type="text" maxlength="40" placeholder="例如：迁移主力账号">
+          </label>
+        </div>
+
+        <div id="import-preview-box" class="import-preview-box hidden">
+          <div class="import-preview-head">
+            <span id="import-preview-format" class="tag tag-accent">已识别格式</span>
+            <span id="import-preview-stats" class="muted"></span>
+          </div>
+          <div id="import-preview-list" class="import-preview-list"></div>
+          <div id="import-preview-errors" class="import-preview-errors hidden"></div>
+        </div>
+
         <div id="import-feedback" class="alert hidden" role="alert"></div>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close-modal="modal-import">取消</button>
+          <button id="btn-import-preview" type="button" class="btn btn-secondary">预检识别</button>
           <button id="btn-import-submit" type="submit" class="btn btn-primary">校验并导入</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 弹窗：多格式导出账号凭据 -->
+  <div id="modal-export" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-export-title">
+    <div class="modal-card modal-card-lg" tabindex="-1">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-export-title">导出账号凭据（多格式）</h3>
+          <p class="muted">按需生成标准文件或复制文本，适配跨机迁移、上游脚本与表格备份</p>
+        </div>
+        <button type="button" class="btn-close" data-close-modal="modal-export" aria-label="关闭">×</button>
+      </div>
+      <div class="stack-md">
+        <div class="alert alert-warn" role="note">
+          安全提醒：导出内容包含账号明文访问/刷新令牌，请妥善保存在私密位置，切勿公开分享或提交至公开代码仓库。
+        </div>
+
+        <div class="field">
+          <div class="export-section-head">
+            <span>导出账号范围</span>
+            <span id="export-scope-hint" class="muted"></span>
+          </div>
+          <div id="export-scope-group" class="filter-pill-group" role="radiogroup" aria-label="导出账号范围">
+            <button type="button" class="filter-pill active" data-export-scope="all">全部账号 <span class="pill-cnt" data-exp-cnt="all">0</span></button>
+            <button type="button" class="filter-pill" data-export-scope="selected" id="btn-export-scope-selected">已勾选 <span class="pill-cnt" data-exp-cnt="selected">0</span></button>
+            <button type="button" class="filter-pill" data-export-scope="enabled">仅启用中 <span class="pill-cnt" data-exp-cnt="enabled">0</span></button>
+            <button type="button" class="filter-pill" data-export-scope="healthy">仅健康正常 <span class="pill-cnt" data-exp-cnt="healthy">0</span></button>
+          </div>
+        </div>
+
+        <div class="field">
+          <span>选择导出格式（全部支持再次无损导入回本面板）</span>
+          <div id="export-format-grid" class="export-format-grid" role="radiogroup" aria-label="导出格式选择"></div>
+        </div>
+
+        <div class="export-sample-box">
+          <div class="export-sample-label muted">格式示意（脱敏预览，不含真实令牌）</div>
+          <pre id="export-sample-code" class="export-sample-code"></pre>
+        </div>
+
+        <div class="export-checks">
+          <label class="switch-inline">
+            <input id="export-rt-only" type="checkbox">
+            <span>仅导出刷新令牌（RT），不含访问令牌（AT）</span>
+          </label>
+          <label class="switch-inline" id="export-remark-option-wrap">
+            <input id="export-include-remark" type="checkbox" checked>
+            <span id="export-remark-option-label">保留账号备注信息</span>
+          </label>
+        </div>
+
+        <div id="export-feedback" class="alert hidden" role="alert"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-export">关闭</button>
+          <button id="btn-export-copy" type="button" class="btn btn-secondary">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span>复制明文凭据</span>
+          </button>
+          <button id="btn-export-download" type="button" class="btn btn-primary">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>下载凭据文件</span>
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 
