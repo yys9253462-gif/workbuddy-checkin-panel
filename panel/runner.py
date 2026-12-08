@@ -26,8 +26,10 @@ from .storage import (
     _atomic_write_json,
     _replace_with_retry,
     _validate_proxy_url,
+    clean_points_number,
     mask_phone,
     now_str,
+    parse_credits_expiry_detail,
     parse_telegram_targets,
 )
 
@@ -371,12 +373,21 @@ def parse_run_output(
             last_credits_idx = None
             continue
 
-        # 紧跟在实时积分行之后的无前缀缩进有效期行
-        if last_credits_idx is not None and line.startswith("   ") and ("有效期" in line or "到期" in line):
+        # 紧跟在实时积分行之后的无前缀缩进有效期行（兼容普通到期与月包清零）
+        stripped_line = line.strip()
+        if (
+            last_credits_idx is not None
+            and line.startswith("   ")
+            and (
+                stripped_line.startswith("⏰")
+                or "有效期" in stripped_line
+                or "月包清零" in stripped_line
+                or ("到期" in stripped_line and "⏳" not in stripped_line and "任务" not in stripped_line)
+            )
+        ):
             rec = _get_rec(last_credits_idx)
-            if not rec["credits_expiry"]:
-                rec["credits_expiry"] = line.strip()
-        elif line.strip():
+            rec["credits_expiry"] = stripped_line
+        elif stripped_line:
             last_credits_idx = None
 
     # 第二遍：解析「各账号运行报告」结构化区块（若存在则覆盖/补充更完整字段）
@@ -421,9 +432,13 @@ def parse_run_output(
                         rec["credits_num"] = float(m_tot.group(1))
                     except ValueError:
                         pass
-        elif "有效期" in line or "到期" in line:
-            if not rec["credits_expiry"]:
-                rec["credits_expiry"] = line.strip()
+        elif (
+            line.strip().startswith("⏰")
+            or "有效期" in line
+            or "月包清零" in line
+            or ("到期" in line and "⏳" not in line and "任务" not in line)
+        ):
+            rec["credits_expiry"] = line.strip()
         elif "📊" in line and "各账号" not in line:
             rec["usage_text"] = line.split("📊", 1)[1].strip()
         elif "🌱" in line:
@@ -633,6 +648,7 @@ def parse_run_output(
             "credits_text": rec["credits_text"],
             "credits_num": rec["credits_num"],
             "credits_expiry": rec["credits_expiry"],
+            "credits_expiry_detail": parse_credits_expiry_detail(rec["credits_expiry"]),
             "usage_text": rec["usage_text"],
             "level": rec["level"],
             "checkin_streak": rec["checkin_streak"],
@@ -956,6 +972,16 @@ def build_run_telegram_report(mode: str, parsed: dict, duration_sec: float) -> t
             level = str(sm.get("level") or "").strip()
             if level and level != "?":
                 detail_parts.append(f"等级 {level}")
+            exp_detail = sm.get("credits_expiry_detail")
+            if not isinstance(exp_detail, dict) and sm.get("credits_expiry"):
+                exp_detail = parse_credits_expiry_detail(str(sm.get("credits_expiry") or ""))
+            if isinstance(exp_detail, dict) and exp_detail.get("has_data"):
+                if exp_detail.get("nearest_full_date") and exp_detail.get("nearest_points"):
+                    n_tag = exp_detail.get("nearest_tag") or "到期"
+                    exp_brief = f"最近 {exp_detail['nearest_date']} {n_tag} {exp_detail['nearest_points']} 分"
+                    if exp_detail.get("soon_points") and exp_detail["soon_points"] > exp_detail["nearest_points"]:
+                        exp_brief += f"（{exp_detail.get('soon_days', 7)}天内 {exp_detail['soon_points']} 分）"
+                    detail_parts.append(exp_brief)
             msg_text = sanitize_log_line(str(acc.get("message") or "").strip())
             if msg_text:
                 detail_parts.append(msg_text[:60])

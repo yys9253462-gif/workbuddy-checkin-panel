@@ -2093,3 +2093,91 @@ def test_runner_telegram_auto_report_policies_and_log_receipt(tmp_path):
         runner.shutdown(timeout=5.0)
         tg_srv.shutdown()
         tg_srv.server_close()
+
+
+def test_parse_credits_expiry_detail_batches_cross_day_and_year():
+    """验证积分分批到期解析：同日批次合并、7日汇总不重复累加、跨天实时校准与跨年推断。"""
+    from panel.storage import TZ_SHANGHAI, parse_credits_expiry_detail
+
+    raw_line = (
+        "⏰ 12-09 到期 100 分（1 天后）｜12-09 到期 10 分（1 天后）"
+        "｜7 天内共 21 批 844 分｜12-16 到期 100 分（8 天后）｜12-31 月包清零 500 分（23 天后）"
+    )
+    now_dec08 = datetime.datetime(2026, 12, 8, 23, 50, 0, tzinfo=TZ_SHANGHAI)
+    d_same_day = parse_credits_expiry_detail(
+        raw_line,
+        ref_run_at="2026-12-08 12:24:29",
+        now_dt=now_dec08,
+    )
+    assert d_same_day["has_data"] is True
+    assert d_same_day["urgency"] == "soon"
+    assert d_same_day["nearest_date"] == "12-09"
+    assert d_same_day["nearest_full_date"] == "2026-12-09"
+    assert d_same_day["nearest_tag"] == "到期"
+    assert d_same_day["nearest_points"] == 110
+    assert d_same_day["nearest_batches"] == 2
+    assert d_same_day["nearest_days_left"] == 1
+    assert d_same_day["nearest_when"] == "明天到期"
+    # 7 天内总积分必须直接等于汇总段 844，绝不能把 100+10 重复累加成 954
+    assert d_same_day["soon_points"] == 844
+    assert d_same_day["soon_batches"] == 21
+    assert d_same_day["next_later_full_date"] == "2026-12-16"
+    assert d_same_day["next_later_points"] == 100
+    assert d_same_day["monthly_full_date"] == "2026-12-31"
+    assert d_same_day["monthly_points"] == 500
+
+    # 跨到次日（2026-12-09）尚未跑新任务时，12-09 自动升级为“今天到期”与 today 紧急度
+    now_dec09 = datetime.datetime(2026, 12, 9, 6, 30, 0, tzinfo=TZ_SHANGHAI)
+    d_next_day = parse_credits_expiry_detail(
+        raw_line,
+        ref_run_at="2026-12-08 12:24:29",
+        now_dt=now_dec09,
+    )
+    assert d_next_day["urgency"] == "today"
+    assert d_next_day["nearest_days_left"] == 0
+    assert d_next_day["nearest_when"] == "今天到期"
+    assert d_next_day["soon_points"] == 844
+
+    # 跨到 2026-12-10 时，12-09 的 110 分已过期，7 日有效积分自动扣减已过期部分
+    now_dec10 = datetime.datetime(2026, 12, 10, 8, 0, 0, tzinfo=TZ_SHANGHAI)
+    d_after_exp = parse_credits_expiry_detail(
+        raw_line,
+        ref_run_at="2026-12-08 12:24:29",
+        now_dt=now_dec10,
+    )
+    assert d_after_exp["soon_points"] == 734
+    assert d_after_exp["nearest_full_date"] == "2026-12-16"
+
+    # 跨年场景：2026-12-28 跑出的 01-03 必须识别为 2027-01-03
+    now_dec28 = datetime.datetime(2026, 12, 28, 10, 0, 0, tzinfo=TZ_SHANGHAI)
+    d_cross_year = parse_credits_expiry_detail(
+        "⏰ 01-03 到期 50.5 分（6 天后）｜01-31 月包清零 500 分（34 天后）",
+        ref_run_at="2026-12-28 07:00:00",
+        now_dt=now_dec28,
+    )
+    assert d_cross_year["nearest_full_date"] == "2027-01-03"
+    assert d_cross_year["nearest_points"] == 50.5
+    assert d_cross_year["soon_points"] == 50.5
+    assert d_cross_year["monthly_full_date"] == "2027-01-31"
+
+
+def test_parse_output_and_overview_expose_monthly_only_and_expiring_stats(tmp_path):
+    """验证仅含月包清零的日志行不被漏抓，且总览接口与电报战报同步输出到期积分统计。"""
+    from panel.runner import build_run_telegram_report, parse_run_output
+
+    phone = "13900001234"
+    live_only_monthly = (
+        "[12:00:03][账号1] 💰 积分: 剩余积分合计500（加量包1剩余500(共500,已用0)）\n"
+        "   ⏰ 12-31 月包清零 500 分（23 天后）\n"
+        "[12:00:05][账号1] 🌱 成长: 等级2 签到连签10天 活跃连签5天 能量3 累签10天\n"
+        "[12:00:08][账号1] 🏁 13*******34: 桌面成长任务完成10/10 等级2 剩余: 无\n"
+    )
+    parsed = parse_run_output(live_only_monthly, [phone], mode="full", exit_code=0)
+    assert parsed["overall_status"] == "success"
+    sm = parsed["account_results"][phone]["summary"]
+    assert "月包清零 500 分" in sm["credits_expiry"]
+    assert sm["credits_expiry_detail"]["monthly_points"] == 500
+    assert sm["credits_expiry_detail"]["nearest_tag"] == "月包清零"
+
+    _title, report_body = build_run_telegram_report("full", parsed, 5.2)
+    assert "月包清零 500 分" in report_body

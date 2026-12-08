@@ -56,6 +56,7 @@
     key: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>',
     shield: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>',
     clock: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    hourglass: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 22h14"/><path d="M5 2h14"/><path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/><path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/></svg>',
     pulse: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
     globe: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg>',
     chevronDown: '<svg class="notify-sub-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>',
@@ -1351,9 +1352,104 @@
     );
   }
 
+  function getCreditExpiryDetail(sm) {
+    if (!sm || typeof sm !== "object") return { has_data: false };
+    if (sm.credits_expiry_detail && typeof sm.credits_expiry_detail === "object") {
+      return sm.credits_expiry_detail;
+    }
+    const raw = String(sm.credits_expiry || "").replace(/^[⏰⏳⚠️\s]+/, "").trim();
+    if (!raw) return { has_data: false };
+    return {
+      has_data: true,
+      raw: raw,
+      urgency: "normal",
+      fallback_text: raw,
+      soon_points: 0,
+      nearest_points: 0,
+      buckets: [],
+    };
+  }
+
+  function buildCreditExpiryTooltip(ed) {
+    if (!ed || !ed.has_data) return "暂无积分到期明细，点击「查资产」或执行签到后自动同步";
+    if (ed.fallback_text) return "积分有效期：" + ed.fallback_text;
+    const lines = ["积分分批到期时间表："];
+    const buckets = Array.isArray(ed.buckets) ? ed.buckets : [];
+    buckets.forEach((b) => {
+      const bNote = b.batches > 1 ? (" · 合 " + b.batches + " 批") : "";
+      lines.push("• " + (b.full_date || b.date) + " " + b.tag + " " + formatNumber(b.points) + " 积分（" + b.when + bNote + "）");
+    });
+    if (ed.soon_points > 0) {
+      const batchNote = ed.soon_batches > 0 ? ("（共 " + ed.soon_batches + " 批）") : "";
+      lines.push("• " + (ed.soon_days || 7) + " 天内即将到期合计：" + formatNumber(ed.soon_points) + " 积分" + batchNote);
+    }
+    return lines.join("\n");
+  }
+
+  function renderCardCreditExpiryPanel(acc) {
+    const sm = (acc && acc.last_summary) || {};
+    const ed = getCreditExpiryDetail(sm);
+    const tip = escapeHtml(buildCreditExpiryTooltip(ed));
+    if (!ed.has_data) {
+      return (
+        '<div class="credit-expiry-panel is-empty" title="' + tip + '">' +
+        '  <span class="cep-empty">' + UI_ICONS.hourglass + '<span>点击「查资产」同步即将到期积分与时间</span></span>' +
+        "</div>"
+      );
+    }
+    if (ed.fallback_text || !ed.nearest_points) {
+      const txt = ed.fallback_text || ed.raw || "暂无近期到期批次";
+      return (
+        '<div class="credit-expiry-panel is-normal" title="' + tip + '">' +
+        '  <div class="cep-main"><span class="cep-lead">' + UI_ICONS.hourglass + "<span>" + escapeHtml(txt) + "</span></span></div>" +
+        "</div>"
+      );
+    }
+
+    const toneCls = ed.urgency === "today" ? "is-today" : (ed.urgency === "soon" ? "is-soon" : "is-normal");
+    const leadVerb = ed.nearest_tag === "月包清零" ? "月包清零" : "最近到期";
+    const fullDate = ed.nearest_full_date || ed.nearest_date || "";
+    const whenTxt = ed.nearest_when ? (" · " + ed.nearest_when) : "";
+    const subPills = [];
+
+    if (ed.soon_points > 0 && Number(ed.soon_points) > Number(ed.nearest_points)) {
+      const bStr = ed.soon_batches > 1 ? (" · " + ed.soon_batches + "批") : "";
+      subPills.push(
+        '<span class="cep-pill is-soon">' +
+        escapeHtml((ed.soon_days || 7) + "天内共到期 " + formatNumber(ed.soon_points) + " 分" + bStr) +
+        "</span>"
+      );
+    }
+    if (ed.next_later_date && ed.next_later_points > 0 && ed.next_later_full_date !== ed.nearest_full_date) {
+      subPills.push(
+        '<span class="cep-pill">' +
+        escapeHtml("下批 " + ed.next_later_date + " 到期 " + formatNumber(ed.next_later_points) + " 分") +
+        "</span>"
+      );
+    }
+    if (ed.monthly_date && ed.monthly_points > 0 && !(ed.nearest_tag === "月包清零" && ed.monthly_full_date === ed.nearest_full_date)) {
+      subPills.push(
+        '<span class="cep-pill is-monthly">' +
+        escapeHtml(ed.monthly_date + " 月包清零 " + formatNumber(ed.monthly_points) + " 分") +
+        "</span>"
+      );
+    }
+
+    return (
+      '<div class="credit-expiry-panel ' + toneCls + '" title="' + tip + '">' +
+      '  <div class="cep-main">' +
+      '    <span class="cep-lead">' + UI_ICONS.hourglass + "<span>" + escapeHtml(leadVerb) + " <strong>" + escapeHtml(formatNumber(ed.nearest_points)) + "</strong> 分</span></span>" +
+      '    <span class="cep-date-badge">' + escapeHtml(fullDate + whenTxt) + "</span>" +
+      "  </div>" +
+      (subPills.length ? ('  <div class="cep-sub">' + subPills.join("") + "</div>") : "") +
+      "</div>"
+    );
+  }
+
   function renderOverviewAccounts(accounts) {
     const grid = $("overview-accounts-grid");
     const sumChip = $("overview-total-credits");
+    const expSumChip = $("overview-expiring-credits");
     const totalCredits = accounts.reduce((acc, item) => {
       const n = item.last_summary && item.last_summary.credits_num;
       return Number.isFinite(Number(n)) ? acc + Number(n) : acc;
@@ -1363,6 +1459,44 @@
       sumChip.classList.remove("hidden");
     } else {
       sumChip.classList.add("hidden");
+    }
+
+    if (expSumChip) {
+      let soonTotal = 0;
+      let hasToday = false;
+      let earliestDate = "";
+      let earliestAnyDate = "";
+      let earliestAnyPts = 0;
+      accounts.forEach((item) => {
+        const ed = getCreditExpiryDetail(item && item.last_summary);
+        if (!ed.has_data) return;
+        if (Number(ed.soon_points) > 0) {
+          soonTotal += Number(ed.soon_points);
+        }
+        if (ed.urgency === "today") hasToday = true;
+        const nd = String(ed.nearest_full_date || "");
+        if (nd && (ed.nearest_days_left == null || ed.nearest_days_left >= 0)) {
+          if (Number(ed.soon_points) > 0 && (!earliestDate || nd < earliestDate)) {
+            earliestDate = nd;
+          }
+          if (!earliestAnyDate || nd < earliestAnyDate) {
+            earliestAnyDate = nd;
+            earliestAnyPts = Number(ed.nearest_points) || 0;
+          } else if (nd === earliestAnyDate) {
+            earliestAnyPts += Number(ed.nearest_points) || 0;
+          }
+        }
+      });
+      if (soonTotal > 0) {
+        expSumChip.className = "credit-exp-sum-chip" + (hasToday ? " is-today" : "");
+        const dateSuffix = earliestDate ? (" · 最早 " + earliestDate) : "";
+        expSumChip.innerHTML = UI_ICONS.hourglass + "<span>7 天内到期 " + escapeHtml(formatNumber(soonTotal)) + " 积分" + escapeHtml(dateSuffix) + "</span>";
+      } else if (earliestAnyDate && earliestAnyPts > 0) {
+        expSumChip.className = "credit-exp-sum-chip is-normal";
+        expSumChip.innerHTML = UI_ICONS.hourglass + "<span>最近到期 " + escapeHtml(earliestAnyDate) + " · " + escapeHtml(formatNumber(earliestAnyPts)) + " 积分</span>";
+      } else {
+        expSumChip.classList.add("hidden");
+      }
     }
 
     if (!accounts.length) {
@@ -1418,8 +1552,11 @@
           '    <span class="badge ' + badgeCls + '"><span class="badge-dot"></span>' + escapeHtml(acc.health_label) + "</span>" +
           "  </div>" +
           '  <div class="account-hero-credit">' +
-          "    <div>" + creditsHtml + "</div>" +
-          '    <span class="g-chip">' + UI_ICONS.sparkle + "<span>" + escapeHtml(levelVal) + "</span></span>" +
+          '    <div class="account-hero-credit-top">' +
+          "      <div>" + creditsHtml + "</div>" +
+          '      <span class="g-chip">' + UI_ICONS.sparkle + "<span>" + escapeHtml(levelVal) + "</span></span>" +
+          "    </div>" +
+          renderCardCreditExpiryPanel(acc) +
           "  </div>" +
           '  <div class="growth-chips">' +
           '    <span class="g-chip">' + escapeHtml(cStreak) + "</span>" +
@@ -1522,6 +1659,20 @@
 
   function sortAccounts(list, mode) {
     const arr = list.slice();
+    if (mode === "credit_expiry_asc") {
+      arr.sort((a, b) => {
+        const ea = getCreditExpiryDetail(a && a.last_summary);
+        const eb = getCreditExpiryDetail(b && b.last_summary);
+        const da = ea.has_data && ea.nearest_days_left != null ? Number(ea.nearest_days_left) : 99999;
+        const db = eb.has_data && eb.nearest_days_left != null ? Number(eb.nearest_days_left) : 99999;
+        if (da !== db) return da - db;
+        const sa = Number(ea.soon_points || ea.nearest_points || 0);
+        const sb = Number(eb.soon_points || eb.nearest_points || 0);
+        if (sb !== sa) return sb - sa;
+        return String(a.masked_phone || "").localeCompare(String(b.masked_phone || ""));
+      });
+      return arr;
+    }
     if (mode === "credits_desc") {
       arr.sort((a, b) => {
         const ca = a.last_summary && a.last_summary.credits_num != null && Number.isFinite(Number(a.last_summary.credits_num))
@@ -1562,6 +1713,24 @@
       : (sm.credits_text || "暂无数据");
     const atExp = (acc.at_meta && acc.at_meta.exp_str) || "未知";
     const rtExp = (acc.rt_meta && acc.rt_meta.exp_str) || "未知";
+    const ed = getCreditExpiryDetail(sm);
+    let creditExpLine = "待同步（运行一次查资产或签到后显示）";
+    if (ed.has_data) {
+      if (ed.nearest_points > 0) {
+        const parts = [
+          (ed.nearest_full_date || ed.nearest_date) + " " + (ed.nearest_tag || "到期") + " " + formatNumber(ed.nearest_points) + " 分" + (ed.nearest_when ? "（" + ed.nearest_when + "）" : ""),
+        ];
+        if (ed.soon_points > ed.nearest_points) {
+          parts.push((ed.soon_days || 7) + "天内共到期 " + formatNumber(ed.soon_points) + " 分");
+        }
+        if (ed.monthly_points > 0 && !(ed.nearest_tag === "月包清零" && ed.monthly_full_date === ed.nearest_full_date)) {
+          parts.push(ed.monthly_date + " 月包清零 " + formatNumber(ed.monthly_points) + " 分");
+        }
+        creditExpLine = parts.join("｜");
+      } else {
+        creditExpLine = ed.fallback_text || ed.raw || "暂无近期到期批次";
+      }
+    }
     const lines = [
       "WorkBuddy 账号脱敏摘要",
       "账号：" + (acc.masked_phone || "未知") + (acc.remark ? "（" + acc.remark + "）" : ""),
@@ -1570,6 +1739,7 @@
         "｜等级 " + (sm.level && sm.level !== "?" ? "Lv." + sm.level : "待查") +
         "｜连签 " + (sm.checkin_streak != null && sm.checkin_streak !== "?" ? sm.checkin_streak + " 天" : "--") +
         "｜活跃 " + (sm.active_streak != null && sm.active_streak !== "?" ? sm.active_streak + " 天" : "--"),
+      "积分到期：" + creditExpLine,
       "访问到期：" + atExp + "｜刷新到期：" + rtExp,
       "最近记录：" + (acc.last_message || "待执行") + (acc.last_run_at ? "（" + acc.last_run_at + "）" : ""),
     ];
@@ -2005,6 +2175,8 @@
           acc.health_label,
           acc.last_message,
           acc.at_meta && acc.at_meta.iss,
+          acc.last_summary && acc.last_summary.credits_expiry,
+          acc.last_summary && acc.last_summary.credits_expiry_detail && acc.last_summary.credits_expiry_detail.nearest_full_date,
         ]
           .join(" ")
           .toLowerCase();
@@ -2056,6 +2228,45 @@
       );
     };
 
+    const renderCreditExpiryManageChip = (sm) => {
+      const ed = getCreditExpiryDetail(sm);
+      const tip = escapeHtml(buildCreditExpiryTooltip(ed));
+      if (!ed.has_data) {
+        return (
+          '<span class="meta-chip" title="' + tip + '">' +
+          UI_ICONS.hourglass +
+          '<span class="mc-k">积分到期</span>' +
+          '<span class="mc-v muted">待同步</span>' +
+          "</span>"
+        );
+      }
+      if (ed.fallback_text || !ed.nearest_points) {
+        return (
+          '<span class="meta-chip" title="' + tip + '">' +
+          UI_ICONS.hourglass +
+          '<span class="mc-k">积分到期</span>' +
+          '<span class="mc-v">' + escapeHtml(ed.fallback_text || ed.raw || "暂无") + "</span>" +
+          "</span>"
+        );
+      }
+      const toneCls = ed.urgency === "today" ? " is-danger" : (ed.urgency === "soon" ? " is-warn" : "");
+      const verb = ed.nearest_tag === "月包清零" ? "清零" : "到期";
+      const dateStr = ed.nearest_full_date || ed.nearest_date;
+      let valStr = dateStr + " " + verb + " " + formatNumber(ed.nearest_points) + " 分";
+      if (ed.soon_points > 0 && Number(ed.soon_points) > Number(ed.nearest_points)) {
+        valStr += "（" + (ed.soon_days || 7) + "天内 " + formatNumber(ed.soon_points) + " 分）";
+      } else if (ed.nearest_when) {
+        valStr += "（" + ed.nearest_when + "）";
+      }
+      return (
+        '<span class="meta-chip' + toneCls + '" title="' + tip + '">' +
+        UI_ICONS.hourglass +
+        '<span class="mc-k">积分到期</span>' +
+        '<span class="mc-v">' + escapeHtml(valStr) + "</span>" +
+        "</span>"
+      );
+    };
+
     wrap.innerHTML = filtered
       .map((acc) => {
         const idStr = String(acc.id);
@@ -2098,6 +2309,7 @@
           creditPillHtml +
           "      </div>" +
           '      <div class="account-meta-strip">' +
+          renderCreditExpiryManageChip(sm) +
           renderExpiryChip("访问到期", UI_ICONS.key, acc.at_meta, 5) +
           renderExpiryChip("刷新到期", UI_ICONS.shield, acc.rt_meta, 7) +
           '        <span class="meta-chip" title="' + escapeHtml("最近轮换时间：" + updatedRaw) + '">' +

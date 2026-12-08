@@ -382,6 +382,26 @@ def make_handler(app: PanelApp):
                 expired_cnt = sum(1 for a in accounts if a["health"] == "expired")
                 paused_cnt = sum(1 for a in accounts if a["health"] == "paused")
                 enabled_cnt = sum(1 for a in accounts if a["enabled"])
+                total_credits = 0.0
+                expiring_soon_credits = 0.0
+                expiring_soon_accounts = 0
+                nearest_credit_dates = []
+                for acc in accounts:
+                    sm = acc.get("last_summary") or {}
+                    c_num = sm.get("credits_num")
+                    if isinstance(c_num, (int, float)) and c_num > 0:
+                        total_credits += float(c_num)
+                    ed = sm.get("credits_expiry_detail") if isinstance(sm.get("credits_expiry_detail"), dict) else {}
+                    soon_pts = ed.get("soon_points")
+                    if isinstance(soon_pts, (int, float)) and soon_pts > 0:
+                        expiring_soon_credits += float(soon_pts)
+                        expiring_soon_accounts += 1
+                    nd = str(ed.get("nearest_full_date") or "")
+                    n_left = ed.get("nearest_days_left")
+                    if nd and (n_left is None or n_left >= 0):
+                        nearest_credit_dates.append(nd)
+                from .storage import clean_points_number
+
                 pub_cfg = app.store.get_public_config()
                 sch_info = app.scheduler.get_next_run_info()
                 sch_info["schedules"] = (pub_cfg.get("scheduler") or {}).get("schedules") or []
@@ -400,6 +420,10 @@ def make_handler(app: PanelApp):
                             "expiring_accounts": expiring_cnt,
                             "expired_accounts": expired_cnt,
                             "paused_accounts": paused_cnt,
+                            "total_credits": clean_points_number(total_credits),
+                            "expiring_soon_credits": clean_points_number(expiring_soon_credits),
+                            "expiring_soon_accounts": expiring_soon_accounts,
+                            "nearest_credit_expiry_date": min(nearest_credit_dates) if nearest_credit_dates else "",
                         },
                         "accounts": accounts,
                         "active_run": app.runner.get_active_state(),

@@ -296,6 +296,7 @@
           <div class="section-title-group">
             <h3>账号资产与凭据寿命</h3>
             <span id="overview-total-credits" class="credit-sum-chip hidden"></span>
+            <span id="overview-expiring-credits" class="credit-exp-sum-chip hidden"></span>
           </div>
           <div class="btn-group">
             <div id="overview-account-filters" class="seg-group" role="tablist" aria-label="总览账号筛选">
@@ -382,6 +383,7 @@
               <label for="account-sort-select" class="sr-only">账号排序方式</label>
               <select id="account-sort-select" class="sort-select" aria-label="账号排序方式">
                 <option value="priority">排序：异常与到期优先</option>
+                <option value="credit_expiry_asc">排序：积分到期优先</option>
                 <option value="credits_desc">排序：剩余积分降序</option>
                 <option value="expiry_asc">排序：令牌到期升序</option>
               </select>

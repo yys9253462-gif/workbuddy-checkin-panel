@@ -269,6 +269,271 @@ def _safe_unix_ts(value) -> int:
     return int(num)
 
 
+# 上游引擎积分分批到期行匹配正则（兼容单批明细段与 N 天内多批汇总段）
+CREDIT_BATCH_SEG_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}|\d{2}-\d{2})\s*(到期|月包清零)\s*([0-9]+(?:\.[0-9]+)?)\s*分(?:[（(]([^）)]+)[）)])?$"
+)
+CREDIT_WINDOW_SEG_RE = re.compile(
+    r"^(\d+)\s*天内共\s*(\d+)\s*批\s*([0-9]+(?:\.[0-9]+)?)\s*分$"
+)
+
+
+def clean_points_number(value):
+    """将积分浮点值规整为干净的整数或最多两位小数。"""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(num):
+        return 0
+    rounded = round(num, 2)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return int(round(rounded))
+    return rounded
+
+
+def _parse_ref_date(ref_run_at: str, default_date: datetime.date) -> datetime.date:
+    text = str(ref_run_at or "").strip()
+    if len(text) >= 10:
+        try:
+            return datetime.date.fromisoformat(text[:10])
+        except ValueError:
+            pass
+    return default_date
+
+
+def _resolve_expiry_date(date_token: str, ref_date: datetime.date):
+    token = str(date_token or "").strip()
+    if len(token) == 10:
+        try:
+            return datetime.date.fromisoformat(token)
+        except ValueError:
+            return None
+    parts = token.split("-")
+    if len(parts) != 2:
+        return None
+    try:
+        month, day = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    for year_offset in range(0, 5):
+        cand_year = ref_date.year + year_offset
+        try:
+            cand = datetime.date(cand_year, month, day)
+        except ValueError:
+            continue
+        if year_offset == 0 and (cand - ref_date).days < -60:
+            continue
+        return cand
+    return None
+
+
+def _format_expiry_when(days_left: int) -> str:
+    if days_left < 0:
+        return "待刷新"
+    if days_left == 0:
+        return "今天到期"
+    if days_left == 1:
+        return "明天到期"
+    if days_left == 2:
+        return "后天到期"
+    return f"{days_left} 天后"
+
+
+def parse_credits_expiry_detail(
+    raw_expiry: str,
+    ref_run_at: str = "",
+    now_dt: datetime.datetime = None,
+) -> dict:
+    """将引擎输出的积分到期流水行解析为前端可直接渲染的结构化分批到期摘要。"""
+    empty_result = {
+        "has_data": False,
+        "raw": "",
+        "urgency": "",
+        "fallback_text": "",
+        "nearest_date": "",
+        "nearest_full_date": "",
+        "nearest_tag": "",
+        "nearest_points": 0,
+        "nearest_batches": 0,
+        "nearest_days_left": None,
+        "nearest_when": "",
+        "soon_days": 7,
+        "soon_points": 0,
+        "soon_batches": 0,
+        "next_later_date": "",
+        "next_later_full_date": "",
+        "next_later_points": 0,
+        "next_later_when": "",
+        "monthly_date": "",
+        "monthly_full_date": "",
+        "monthly_points": 0,
+        "monthly_days_left": None,
+        "monthly_when": "",
+        "buckets": [],
+    }
+    text = str(raw_expiry or "").strip()
+    if not text:
+        return empty_result
+
+    clean_raw = re.sub(r"^[⏰⏳⚠️\s]+", "", text).strip()
+    if not clean_raw:
+        return empty_result
+
+    base_now = now_dt.astimezone(TZ_SHANGHAI) if (now_dt and now_dt.tzinfo) else (now_dt or now_shanghai())
+    today = base_now.date()
+    ref_date = _parse_ref_date(ref_run_at, today)
+
+    segments = [seg.strip() for seg in re.split(r"[｜|]+", clean_raw) if seg.strip()]
+    grouped = {}
+    window_days = None
+    window_batches = None
+    window_points = None
+
+    for seg in segments:
+        m_win = CREDIT_WINDOW_SEG_RE.match(seg)
+        if m_win:
+            try:
+                window_days = int(m_win.group(1))
+                window_batches = int(m_win.group(2))
+                window_points = float(m_win.group(3))
+            except ValueError:
+                pass
+            continue
+
+        m_batch = CREDIT_BATCH_SEG_RE.match(seg)
+        if m_batch:
+            d_tok, tag, pts_raw, _orig_when = m_batch.groups()
+            resolved = _resolve_expiry_date(d_tok, ref_date)
+            if resolved is None:
+                continue
+            try:
+                pts_val = float(pts_raw)
+            except ValueError:
+                continue
+            if not math.isfinite(pts_val) or pts_val <= 0:
+                continue
+            full_str = resolved.strftime("%Y-%m-%d")
+            short_str = resolved.strftime("%m-%d")
+            days_left = (resolved - today).days
+            b_key = (full_str, tag)
+            if b_key not in grouped:
+                grouped[b_key] = {
+                    "date": short_str,
+                    "full_date": full_str,
+                    "tag": tag,
+                    "points_float": pts_val,
+                    "batches": 1,
+                    "days_left": days_left,
+                    "when": _format_expiry_when(days_left),
+                }
+            else:
+                grouped[b_key]["points_float"] += pts_val
+                grouped[b_key]["batches"] += 1
+
+    if not grouped and window_points is None:
+        fallback = dict(empty_result)
+        fallback["has_data"] = True
+        fallback["raw"] = clean_raw
+        fallback["urgency"] = "normal"
+        fallback["fallback_text"] = clean_raw
+        return fallback
+
+    sorted_buckets = sorted(
+        grouped.values(),
+        key=lambda item: (item["full_date"], 0 if item["tag"] == "到期" else 1),
+    )
+    buckets_public = [
+        {
+            "date": b["date"],
+            "full_date": b["full_date"],
+            "tag": b["tag"],
+            "points": clean_points_number(b["points_float"]),
+            "batches": b["batches"],
+            "days_left": b["days_left"],
+            "when": b["when"],
+        }
+        for b in sorted_buckets
+    ]
+
+    live_buckets = [b for b in sorted_buckets if b["days_left"] >= 0]
+    nearest_src = live_buckets[0] if live_buckets else (sorted_buckets[-1] if sorted_buckets else None)
+
+    soon_days = int(window_days) if (window_days and window_days > 0) else 7
+    visible_soon = [b for b in sorted_buckets if 0 <= b["days_left"] <= soon_days]
+    visible_soon_pts = sum(b["points_float"] for b in visible_soon)
+    visible_soon_batches = sum(b["batches"] for b in visible_soon)
+
+    if window_points is not None and (today - ref_date).days <= soon_days:
+        expired_in_ref = [b for b in sorted_buckets if b["days_left"] < 0]
+        expired_pts = sum(b["points_float"] for b in expired_in_ref)
+        expired_batches = sum(b["batches"] for b in expired_in_ref)
+        final_soon_pts = max(visible_soon_pts, window_points - expired_pts)
+        final_soon_batches = max(visible_soon_batches, int(window_batches or 0) - expired_batches)
+    else:
+        final_soon_pts = visible_soon_pts
+        final_soon_batches = visible_soon_batches
+
+    monthly_candidates = [b for b in live_buckets if b["tag"] == "月包清零"] or [
+        b for b in sorted_buckets if b["tag"] == "月包清零"
+    ]
+    monthly_src = monthly_candidates[0] if monthly_candidates else None
+
+    later_promo = [b for b in live_buckets if b["tag"] == "到期" and b["days_left"] > soon_days]
+    later_src = later_promo[0] if later_promo else None
+
+    urgency = "normal"
+    if nearest_src is not None and nearest_src["days_left"] == 0:
+        urgency = "today"
+    elif final_soon_pts > 0 or (nearest_src is not None and 0 <= nearest_src["days_left"] <= soon_days):
+        urgency = "soon"
+
+    result = dict(empty_result)
+    result.update(
+        {
+            "has_data": True,
+            "raw": clean_raw,
+            "urgency": urgency,
+            "soon_days": soon_days,
+            "soon_points": clean_points_number(final_soon_pts),
+            "soon_batches": int(max(0, final_soon_batches)),
+            "buckets": buckets_public,
+        }
+    )
+    if nearest_src is not None:
+        result.update(
+            {
+                "nearest_date": nearest_src["date"],
+                "nearest_full_date": nearest_src["full_date"],
+                "nearest_tag": nearest_src["tag"],
+                "nearest_points": clean_points_number(nearest_src["points_float"]),
+                "nearest_batches": nearest_src["batches"],
+                "nearest_days_left": nearest_src["days_left"],
+                "nearest_when": nearest_src["when"],
+            }
+        )
+    if later_src is not None:
+        result.update(
+            {
+                "next_later_date": later_src["date"],
+                "next_later_full_date": later_src["full_date"],
+                "next_later_points": clean_points_number(later_src["points_float"]),
+                "next_later_when": later_src["when"],
+            }
+        )
+    if monthly_src is not None:
+        result.update(
+            {
+                "monthly_date": monthly_src["date"],
+                "monthly_full_date": monthly_src["full_date"],
+                "monthly_points": clean_points_number(monthly_src["points_float"]),
+                "monthly_days_left": monthly_src["days_left"],
+                "monthly_when": monthly_src["when"],
+            }
+        )
+    return result
+
+
 def _format_ts_shanghai(ts: int) -> str:
     """安全将时间戳格式化为北京时间，异常返回空字符串。"""
     if ts <= 0:
@@ -1648,6 +1913,15 @@ class PanelStore:
             health = "expiring"
             health_label = "待续期"
 
+        last_run_at = str(ent.get("last_run_at") or "")
+        raw_summary = ent.get("last_summary")
+        public_summary = dict(raw_summary) if isinstance(raw_summary, dict) else {}
+        raw_credit_exp = str(public_summary.get("credits_expiry") or "").strip()
+        public_summary["credits_expiry_detail"] = parse_credits_expiry_detail(
+            raw_credit_exp,
+            ref_run_at=last_run_at,
+        )
+
         return {
             "id": key,
             "masked_phone": mask_phone(key),
@@ -1660,8 +1934,8 @@ class PanelStore:
             "health_label": health_label,
             "last_status": str(ent.get("last_status") or "pending"),
             "last_message": str(ent.get("last_message") or ""),
-            "last_run_at": str(ent.get("last_run_at") or ""),
-            "last_summary": ent.get("last_summary") or {},
+            "last_run_at": last_run_at,
+            "last_summary": public_summary,
             "at_meta": {
                 "present": at_meta["present"],
                 "exp_str": at_meta["exp_str"],
