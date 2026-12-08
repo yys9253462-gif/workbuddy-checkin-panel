@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import hmac
+import html
 import json
 import os
 import py_compile
@@ -19,7 +20,16 @@ from pathlib import Path
 
 import requests
 
-from .storage import PanelStore, _atomic_write_json, _replace_with_retry, mask_phone, now_str
+from .storage import (
+    TELEGRAM_BOT_TOKEN_RE,
+    PanelStore,
+    _atomic_write_json,
+    _replace_with_retry,
+    _validate_proxy_url,
+    mask_phone,
+    now_str,
+    parse_telegram_targets,
+)
 
 # 脱敏正则：彻底遮蔽任何可能出现在日志里的令牌与通知密钥原文
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")
@@ -31,6 +41,8 @@ JSON_TOKEN_RE = re.compile(
 )
 URL_SECRET_PARAM_RE = re.compile(r"((?:access_token|key|sign|token)=)[^&\s'\"<>]+", re.IGNORECASE)
 SERVERCHAN_KEY_RE = re.compile(r"\b(?:SCT[A-Za-z0-9]{12,}|sctp\d+t[A-Za-z0-9]{8,})\b")
+TG_BOT_URL_TOKEN_RE = re.compile(r"bot\d{5,16}(?::|%3[Aa])[A-Za-z0-9_-]{20,}")
+PROXY_AUTH_RE = re.compile(r"((?:https?|socks5h?)://)([^/\s:@]+:[^/\s@]+@)", re.IGNORECASE)
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 # 上游仓库名与提交指纹安全格式校验
@@ -149,6 +161,8 @@ def _terminate_process_tree(proc: subprocess.Popen, force: bool = False) -> None
 def sanitize_log_line(line: str, extra_secrets=None) -> str:
     """清理终端控制符并遮蔽任何令牌与通知密钥原文，防止敏感信息写入日志或展示到前端。"""
     clean = ANSI_RE.sub("", str(line or ""))
+    clean = TG_BOT_URL_TOKEN_RE.sub("bot***[已脱敏]***", clean)
+    clean = PROXY_AUTH_RE.sub(r"\1***@", clean)
     clean = JWT_RE.sub("<令牌已脱敏>", clean)
     clean = BEARER_RE.sub(r"\1<令牌已脱敏>", clean)
     clean = REFRESH_HDR_RE.sub(r"\1<令牌已脱敏>", clean)
@@ -695,22 +709,356 @@ def _resolve_wecom_url(raw_wecom: str) -> str:
     return "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + urllib.parse.quote(raw, safe="")
 
 
-def send_direct_test_notification(notify_cfg: dict) -> dict:
-    """向全部已配置的推送渠道发送一条中文测试消息，返回各渠道投递结果。"""
+NOTIFY_CHANNEL_LABELS = {
+    "telegram": "Telegram 机器人",
+    "wecom": "企业微信机器人",
+    "dingtalk": "钉钉机器人",
+    "pushplus": "微信推送（PushPlus）",
+    "wxpusher": "微信推送（WxPusher）",
+    "bark": "苹果端推送（Bark）",
+    "serverchan": "Server 酱",
+}
+
+
+def _parse_telegram_targets(raw_chat_id: str) -> list:
+    """拆解并校验电报接收会话目标，返回 (chat_id, message_thread_id_or_None) 列表。"""
+    return parse_telegram_targets(raw_chat_id)
+
+
+def _format_telegram_html_message(title: str, body: str) -> str:
+    """构造经过 HTML 安全转义且不超过 3900 字符上限的电报通知正文。"""
+    clean_title = str(title or "WorkBuddy 签到面板通知").strip()[:200]
+    clean_body = str(body or "").strip()
+    max_body_chars = max(500, 3750 - len(clean_title))
+    if len(clean_body) > max_body_chars:
+        clean_body = clean_body[:max_body_chars] + "\n...(内容超长已截断)"
+    escaped_title = html.escape(clean_title, quote=False)
+    escaped_body = html.escape(clean_body, quote=False)
+    html_text = f"<b>{escaped_title}</b>\n\n{escaped_body}"
+    if len(html_text) > 3900:
+        safe_cut = html_text[:3875]
+        amp_pos = safe_cut.rfind("&")
+        if amp_pos != -1 and ";" not in safe_cut[amp_pos:]:
+            safe_cut = safe_cut[:amp_pos]
+        if "<b>" in safe_cut and "</b>" not in safe_cut:
+            safe_cut += "</b>"
+        html_text = safe_cut + "\n...(内容超长已截断)"
+    return html_text
+
+
+def send_telegram_message(notify_cfg: dict, title: str, body: str, timeout: int = 15) -> dict:
+    """向配置的单个或多个电报会话（含超级群话题）发送中文通知，严格校验响应并彻底脱敏异常。"""
+    cfg = notify_cfg if isinstance(notify_cfg, dict) else {}
+    bot_token = str(cfg.get("telegram_bot_token") or "").strip()
+    raw_chat_id = str(cfg.get("telegram_chat_id") or "").strip()
+    raw_api_base = str(cfg.get("telegram_api_base") or "").strip()
+    raw_proxy = str(cfg.get("telegram_proxy") or "").strip()
+    extra_secrets = [s for s in (bot_token, raw_proxy) if s and len(s) >= 8]
+
+    if not bot_token and not raw_chat_id:
+        return {
+            "configured": False,
+            "ok": False,
+            "channel": "Telegram 机器人",
+            "key": "telegram",
+            "message": "尚未配置电报机器人令牌与会话编号",
+        }
+    if not bot_token or not raw_chat_id:
+        return {
+            "configured": True,
+            "ok": False,
+            "channel": "Telegram 机器人",
+            "key": "telegram",
+            "message": "需同时填写机器人令牌与接收会话编号",
+        }
+    if not TELEGRAM_BOT_TOKEN_RE.match(bot_token):
+        return {
+            "configured": True,
+            "ok": False,
+            "channel": "Telegram 机器人",
+            "key": "telegram",
+            "message": "电报机器人令牌格式不正确，应为「数字编号:密钥」格式",
+        }
+    try:
+        targets = _parse_telegram_targets(raw_chat_id)
+    except ValueError as exc:
+        return {
+            "configured": True,
+            "ok": False,
+            "channel": "Telegram 机器人",
+            "key": "telegram",
+            "message": sanitize_log_line(str(exc), extra_secrets=extra_secrets)[:100],
+        }
+
+    base = "https://api.telegram.org"
+    if raw_api_base:
+        if not _is_valid_http_url(raw_api_base):
+            return {
+                "configured": True,
+                "ok": False,
+                "channel": "Telegram 机器人",
+                "key": "telegram",
+                "message": "电报机器人自定义接口地址格式无效，须以 http:// 或 https:// 开头",
+            }
+        base = raw_api_base.rstrip("/")
+        if base.lower().endswith("/bot"):
+            base = base[:-4].rstrip("/")
+
+    req_proxies = None
+    if raw_proxy:
+        try:
+            _validate_proxy_url(raw_proxy, "电报机器人代理地址")
+        except ValueError as exc:
+            return {
+                "configured": True,
+                "ok": False,
+                "channel": "Telegram 机器人",
+                "key": "telegram",
+                "message": sanitize_log_line(str(exc), extra_secrets=extra_secrets)[:100],
+            }
+        req_proxies = {"http": raw_proxy, "https": raw_proxy}
+
+    html_text = _format_telegram_html_message(title, body)
+    api_url = f"{base}/bot{bot_token}/sendMessage"
+    delivered_cnt = 0
+    last_msg_id = None
+    errors = []
+
+    with requests.Session() as sess:
+        sess.trust_env = False
+        for chat_id, thread_id in targets:
+            payload = {
+                "chat_id": chat_id,
+                "text": html_text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            }
+            if thread_id is not None:
+                payload["message_thread_id"] = int(thread_id)
+            post_kwargs = {"json": payload, "timeout": timeout}
+            if req_proxies:
+                post_kwargs["proxies"] = req_proxies
+            try:
+                resp = sess.post(api_url, **post_kwargs)
+                data = _safe_json_dict(resp)
+                if resp.status_code == 200 and data.get("ok") is True:
+                    delivered_cnt += 1
+                    res_obj = data.get("result")
+                    if isinstance(res_obj, dict) and res_obj.get("message_id") is not None:
+                        last_msg_id = res_obj.get("message_id")
+                else:
+                    desc = str(data.get("description") or f"状态码 {resp.status_code}").strip()
+                    errors.append(sanitize_log_line(desc, extra_secrets=extra_secrets))
+            except Exception as exc:
+                errors.append(sanitize_log_line(str(exc), extra_secrets=extra_secrets))
+
+    total_targets = len(targets)
+    if delivered_cnt == total_targets and total_targets > 0:
+        if total_targets == 1:
+            raw_msg = f"已送达（消息编号 {last_msg_id}）" if last_msg_id is not None else "已送达目标会话"
+        else:
+            raw_msg = f"已全部送达（{delivered_cnt}/{total_targets} 个会话）"
+        return {
+            "configured": True,
+            "ok": True,
+            "channel": "Telegram 机器人",
+            "key": "telegram",
+            "message": sanitize_log_line(raw_msg, extra_secrets=extra_secrets)[:100],
+        }
+
+    first_err = errors[0] if errors else "未知投递错误"
+    if delivered_cnt > 0:
+        raw_msg = f"部分送达（{delivered_cnt}/{total_targets}），失败：{first_err}"
+    else:
+        raw_msg = first_err
+    return {
+        "configured": True,
+        "ok": False,
+        "channel": "Telegram 机器人",
+        "key": "telegram",
+        "message": sanitize_log_line(raw_msg, extra_secrets=extra_secrets)[:100],
+    }
+
+
+def should_trigger_run_telegram(mode: str, policy: str, overall_status: str) -> bool:
+    """判断本轮签到任务结束后是否应触发面板侧电报战报推送。"""
+    if mode in ("query", "refresh"):
+        return False
+    pol = str(policy or "fail").strip().lower()
+    if pol == "off":
+        return False
+    if pol == "always":
+        return True
+    if pol == "fail":
+        return str(overall_status or "") != "success"
+    return False
+
+
+def build_run_telegram_report(mode: str, parsed: dict, duration_sec: float) -> tuple:
+    """构造签到任务完成后的中文脱敏电报战报，返回 (标题, 正文)，绝不含明文手机号或令牌。"""
+    mode_map = {
+        "full": "全流程签到",
+        "sign_retry": "补签重试",
+        "query": "仅查询资产",
+        "refresh": "刷新令牌",
+    }
+    status_map = {
+        "success": "全部成功",
+        "partial": "部分失败",
+        "failed": "执行失败",
+        "cancelled": "已中止",
+    }
+    acc_status_map = {
+        "ok": "成功",
+        "auth_failed": "凭据失效",
+        "error": "失败",
+    }
+    data = parsed if isinstance(parsed, dict) else {}
+    overall = str(data.get("overall_status") or "failed")
+    mode_cn = mode_map.get(mode, str(mode or "签到任务"))
+    status_cn = status_map.get(overall, overall)
+    ok_cnt = int(data.get("ok_accounts") or 0)
+    fail_cnt = int(data.get("fail_accounts") or 0)
+    pub_summary = data.get("summary_public") if isinstance(data.get("summary_public"), dict) else {}
+    pub_accounts = pub_summary.get("accounts") if isinstance(pub_summary.get("accounts"), list) else []
+    total_cnt = int(data.get("total_accounts") or len(pub_accounts) or (ok_cnt + fail_cnt))
+    dur_val = round(max(0.0, float(duration_sec or 0.0)), 1)
+
+    title = sanitize_log_line(f"WorkBuddy 签到战报 · {status_cn}（{ok_cnt}/{total_cnt}）")
+    lines = [
+        f"执行模式：{mode_cn}",
+        f"整体状态：{status_cn}",
+        f"账号统计：成功 {ok_cnt} / 失败 {fail_cnt}（共 {total_cnt} 个）",
+        f"执行耗时：{dur_val} 秒",
+        f"播报时间：{now_str()}",
+    ]
+    if pub_accounts:
+        lines.append("")
+        lines.append("逐账号明细：")
+        for idx, acc in enumerate(pub_accounts, start=1):
+            if not isinstance(acc, dict):
+                continue
+            raw_masked = str(acc.get("masked_phone") or "").strip()
+            safe_phone = raw_masked if ("*" in raw_masked and raw_masked) else mask_phone(raw_masked or f"账号{idx}")
+            st_key = str(acc.get("status") or "unknown")
+            st_cn = acc_status_map.get(st_key, st_key)
+            sm = acc.get("summary") if isinstance(acc.get("summary"), dict) else {}
+            detail_parts = []
+            credits_num = sm.get("credits_num")
+            credits_text = str(sm.get("credits_text") or "").strip()
+            if credits_num is not None:
+                detail_parts.append(f"积分 {credits_num}")
+            elif credits_text:
+                detail_parts.append(f"积分 {credits_text[:36]}")
+            streak = str(sm.get("checkin_streak") or "").strip()
+            if streak and streak != "?":
+                detail_parts.append(f"连签 {streak} 天")
+            level = str(sm.get("level") or "").strip()
+            if level and level != "?":
+                detail_parts.append(f"等级 {level}")
+            msg_text = sanitize_log_line(str(acc.get("message") or "").strip())
+            if msg_text:
+                detail_parts.append(msg_text[:60])
+            joined = " | ".join(detail_parts) if detail_parts else "无附加摘要"
+            lines.append(sanitize_log_line(f"{idx}. {safe_phone} [{st_cn}]：{joined}"))
+    return title, "\n".join(lines)
+
+
+def send_direct_test_notification(notify_cfg: dict, target_channel: str = "") -> dict:
+    """向全部已配置推送渠道或指定的单一渠道发送中文测试通知，返回分渠道投递明细。"""
+    cfg = notify_cfg if isinstance(notify_cfg, dict) else {}
+    target = str(target_channel or "").strip().lower()
+    if target and target not in NOTIFY_CHANNEL_LABELS:
+        return {"ok": False, "message": "未知的推送渠道标识", "results": []}
+
     title = "WorkBuddy 签到面板 · 测试通知"
     body = (
         f"这是一条来自 WorkBuddy 自动签到管理面板的测试推送。\n"
         f"发送时间（北京时间）：{now_str()}\n"
         f"如果你看到这条消息，说明当前告警渠道已配置连通。"
     )
-    results = []
+    extra_secrets = [
+        str(v).strip()
+        for k, v in cfg.items()
+        if k != "policy" and len(str(v or "").strip()) >= 8
+    ]
 
-    with requests.Session() as sess:
-        sess.trust_env = False
+    def _safe_msg(raw_text: str) -> str:
+        return sanitize_log_line(raw_text, extra_secrets=extra_secrets)[:100]
 
-        # 1. PushPlus 微信推送
-        pp_tok = str(notify_cfg.get("pushplus_token") or "").strip()
-        if pp_tok:
+    def _test_one(ch_key: str, sess: requests.Session):
+        label = NOTIFY_CHANNEL_LABELS[ch_key]
+        if ch_key == "telegram":
+            tg_tok = str(cfg.get("telegram_bot_token") or "").strip()
+            tg_chat = str(cfg.get("telegram_chat_id") or "").strip()
+            if not tg_tok and not tg_chat:
+                return None
+            tg_res = send_telegram_message(cfg, title, body, timeout=15)
+            return {"key": "telegram", "channel": label, "ok": bool(tg_res["ok"]), "message": tg_res["message"]}
+
+        if ch_key == "wecom":
+            wecom = str(cfg.get("wecom_webhook") or "").strip()
+            if not wecom:
+                return None
+            wecom_url = _resolve_wecom_url(wecom)
+            if not _is_valid_http_url(wecom_url):
+                return {"key": "wecom", "channel": label, "ok": False, "message": "回调地址格式无效"}
+            try:
+                r = sess.post(
+                    wecom_url,
+                    json={"msgtype": "text", "text": {"content": f"{title}\n\n{body}"}},
+                    timeout=15,
+                )
+                d = _safe_json_dict(r)
+                ok = d.get("errcode") == 0
+                return {
+                    "key": "wecom",
+                    "channel": label,
+                    "ok": ok,
+                    "message": _safe_msg(str(d.get("errmsg") or f"状态码 {r.status_code}")),
+                }
+            except Exception as exc:
+                return {"key": "wecom", "channel": label, "ok": False, "message": _safe_msg(str(exc))}
+
+        if ch_key == "dingtalk":
+            dt_url = str(cfg.get("dingtalk_webhook") or "").strip()
+            dt_sec = str(cfg.get("dingtalk_secret") or "").strip()
+            if not dt_url and not dt_sec:
+                return None
+            if not dt_url:
+                return {"key": "dingtalk", "channel": label, "ok": False, "message": "需填写钉钉机器人回调地址"}
+            if not _is_valid_http_url(dt_url):
+                return {"key": "dingtalk", "channel": label, "ok": False, "message": "回调地址格式无效，须以 http:// 或 https:// 开头"}
+            try:
+                target_url = dt_url
+                if dt_sec:
+                    ts = str(int(time.time() * 1000))
+                    sign_raw = f"{ts}\n{dt_sec}".encode("utf-8")
+                    sign = urllib.parse.quote_plus(
+                        base64.b64encode(hmac.new(dt_sec.encode("utf-8"), sign_raw, hashlib.sha256).digest())
+                    )
+                    sep = "&" if "?" in target_url else "?"
+                    target_url = f"{target_url}{sep}timestamp={ts}&sign={sign}"
+                r = sess.post(
+                    target_url,
+                    json={"msgtype": "text", "text": {"content": f"{title}\n\n{body}"}},
+                    timeout=15,
+                )
+                d = _safe_json_dict(r)
+                ok = d.get("errcode") == 0
+                return {
+                    "key": "dingtalk",
+                    "channel": label,
+                    "ok": ok,
+                    "message": _safe_msg(str(d.get("errmsg") or f"状态码 {r.status_code}")),
+                }
+            except Exception as exc:
+                return {"key": "dingtalk", "channel": label, "ok": False, "message": _safe_msg(str(exc))}
+
+        if ch_key == "pushplus":
+            pp_tok = str(cfg.get("pushplus_token") or "").strip()
+            if not pp_tok:
+                return None
             try:
                 r = sess.post(
                     "https://www.pushplus.plus/send",
@@ -719,34 +1067,29 @@ def send_direct_test_notification(notify_cfg: dict) -> dict:
                 )
                 d = _safe_json_dict(r)
                 ok = d.get("code") == 200
-                results.append(
-                    {"channel": "微信推送（PushPlus）", "ok": ok, "message": str(d.get("msg") or f"状态码 {r.status_code}")[:80]}
-                )
+                return {
+                    "key": "pushplus",
+                    "channel": label,
+                    "ok": ok,
+                    "message": _safe_msg(str(d.get("msg") or f"状态码 {r.status_code}")),
+                }
             except Exception as exc:
-                results.append({"channel": "微信推送（PushPlus）", "ok": False, "message": str(exc)[:80]})
+                return {"key": "pushplus", "channel": label, "ok": False, "message": _safe_msg(str(exc))}
 
-        # 2. Bark 苹果端推送
-        bark_url = str(notify_cfg.get("bark_url") or "").strip().rstrip("/")
-        if bark_url:
-            if not _is_valid_http_url(bark_url):
-                results.append({"channel": "苹果端推送（Bark）", "ok": False, "message": "推送地址格式无效，须以 http:// 或 https:// 开头"})
-            else:
-                try:
-                    r = sess.post(bark_url, json={"title": title, "body": body}, timeout=15)
-                    d = _safe_json_dict(r)
-                    ok = d.get("code") == 200
-                    results.append(
-                        {"channel": "苹果端推送（Bark）", "ok": ok, "message": str(d.get("message") or f"状态码 {r.status_code}")[:80]}
-                    )
-                except Exception as exc:
-                    results.append({"channel": "苹果端推送（Bark）", "ok": False, "message": str(exc)[:80]})
-
-        # 3. WxPusher（严格检查单接收人投递状态，避免仅受理成功导致的假绿）
-        wx_tok = str(notify_cfg.get("wxpusher_app_token") or "").strip()
-        wx_uid = str(notify_cfg.get("wxpusher_uid") or "").strip()
-        if wx_tok and wx_uid:
+        if ch_key == "wxpusher":
+            wx_tok = str(cfg.get("wxpusher_app_token") or "").strip()
+            wx_uid = str(cfg.get("wxpusher_uid") or "").strip()
+            if not wx_tok and not wx_uid:
+                return None
+            if not wx_tok or not wx_uid:
+                return {
+                    "key": "wxpusher",
+                    "channel": label,
+                    "ok": False,
+                    "message": "需同时填写 WxPusher 应用令牌与用户编号",
+                }
             try:
-                uids = [x.strip() for x in re.split(r"[,;，\s]+", wx_uid) if x.strip()]
+                uids = [x.strip() for x in re.split(r"[,;，；\s]+", wx_uid) if x.strip()]
                 r = sess.post(
                     "https://wxpusher.zjiecode.com/api/send/message",
                     json={"appToken": wx_tok, "content": body, "summary": title, "contentType": 1, "uids": uids},
@@ -758,87 +1101,105 @@ def send_direct_test_notification(notify_cfg: dict) -> dict:
                     if items:
                         delivered = [x for x in items if isinstance(x, dict) and x.get("code") == 1000]
                         if delivered:
-                            results.append(
-                                {"channel": "微信推送（WxPusher）", "ok": True, "message": f"已送达 {len(delivered)}/{len(uids)} 个接收人"}
-                            )
-                        else:
-                            why = "；".join(
-                                sorted({str(x.get("status") or x.get("code"))[:60] for x in items if isinstance(x, dict)})
-                            )
-                            results.append(
-                                {"channel": "微信推送（WxPusher）", "ok": False, "message": (why or "接收人未送达")[:80]}
-                            )
-                    else:
-                        results.append(
-                            {"channel": "微信推送（WxPusher）", "ok": True, "message": str(d.get("msg") or "发送成功")[:80]}
+                            return {
+                                "key": "wxpusher",
+                                "channel": label,
+                                "ok": True,
+                                "message": f"已送达 {len(delivered)}/{len(uids)} 个接收人",
+                            }
+                        why = "；".join(
+                            sorted({str(x.get("status") or x.get("code"))[:60] for x in items if isinstance(x, dict)})
                         )
-                else:
-                    results.append(
-                        {"channel": "微信推送（WxPusher）", "ok": False, "message": str(d.get("msg") or f"状态码 {r.status_code}")[:80]}
-                    )
+                        return {
+                            "key": "wxpusher",
+                            "channel": label,
+                            "ok": False,
+                            "message": _safe_msg(why or "接收人未送达"),
+                        }
+                    return {
+                        "key": "wxpusher",
+                        "channel": label,
+                        "ok": True,
+                        "message": _safe_msg(str(d.get("msg") or "发送成功")),
+                    }
+                return {
+                    "key": "wxpusher",
+                    "channel": label,
+                    "ok": False,
+                    "message": _safe_msg(str(d.get("msg") or f"状态码 {r.status_code}")),
+                }
             except Exception as exc:
-                results.append({"channel": "微信推送（WxPusher）", "ok": False, "message": str(exc)[:80]})
+                return {"key": "wxpusher", "channel": label, "ok": False, "message": _safe_msg(str(exc))}
 
-        # 4. Server 酱（兼容 sctp 方糖专属通道）
-        sc_key = str(notify_cfg.get("serverchan_sendkey") or "").strip()
-        if sc_key:
+        if ch_key == "bark":
+            bark_url = str(cfg.get("bark_url") or "").strip().rstrip("/")
+            if not bark_url:
+                return None
+            if not _is_valid_http_url(bark_url):
+                return {"key": "bark", "channel": label, "ok": False, "message": "推送地址格式无效，须以 http:// 或 https:// 开头"}
+            try:
+                r = sess.post(bark_url, json={"title": title, "body": body}, timeout=15)
+                d = _safe_json_dict(r)
+                ok = d.get("code") == 200
+                return {
+                    "key": "bark",
+                    "channel": label,
+                    "ok": ok,
+                    "message": _safe_msg(str(d.get("message") or f"状态码 {r.status_code}")),
+                }
+            except Exception as exc:
+                return {"key": "bark", "channel": label, "ok": False, "message": _safe_msg(str(exc))}
+
+        if ch_key == "serverchan":
+            sc_key = str(cfg.get("serverchan_sendkey") or "").strip()
+            if not sc_key:
+                return None
             try:
                 url = _resolve_serverchan_url(sc_key)
                 r = sess.post(url, data={"title": title, "desp": body}, timeout=15)
                 d = _safe_json_dict(r)
                 ok = d.get("code") == 0
-                results.append(
-                    {"channel": "Server 酱", "ok": ok, "message": str(d.get("message") or f"状态码 {r.status_code}")[:80]}
-                )
+                return {
+                    "key": "serverchan",
+                    "channel": label,
+                    "ok": ok,
+                    "message": _safe_msg(str(d.get("message") or f"状态码 {r.status_code}")),
+                }
             except Exception as exc:
-                results.append({"channel": "Server 酱", "ok": False, "message": str(exc)[:80]})
+                return {"key": "serverchan", "channel": label, "ok": False, "message": _safe_msg(str(exc))}
+        return None
 
-        # 5. 企业微信机器人（兼容完整地址或仅填密钥）
-        wecom = str(notify_cfg.get("wecom_webhook") or "").strip()
-        if wecom:
-            wecom_url = _resolve_wecom_url(wecom)
-            if not _is_valid_http_url(wecom_url):
-                results.append({"channel": "企业微信机器人", "ok": False, "message": "回调地址格式无效"})
-            else:
-                try:
-                    r = sess.post(wecom_url, json={"msgtype": "text", "text": {"content": f"{title}\n\n{body}"}}, timeout=15)
-                    d = _safe_json_dict(r)
-                    ok = d.get("errcode") == 0
-                    results.append(
-                        {"channel": "企业微信机器人", "ok": ok, "message": str(d.get("errmsg") or f"状态码 {r.status_code}")[:80]}
-                    )
-                except Exception as exc:
-                    results.append({"channel": "企业微信机器人", "ok": False, "message": str(exc)[:80]})
+    with requests.Session() as sess:
+        sess.trust_env = False
+        if target:
+            single = _test_one(target, sess)
+            if single is None:
+                unconfigured_msg = "该渠道尚未保存配置，请先填写并点击保存推送配置后再测试"
+                return {
+                    "ok": False,
+                    "message": unconfigured_msg,
+                    "results": [
+                        {
+                            "key": target,
+                            "channel": NOTIFY_CHANNEL_LABELS[target],
+                            "ok": False,
+                            "message": unconfigured_msg,
+                        }
+                    ],
+                }
+            ok_single = bool(single["ok"])
+            top_msg = (
+                f"{single['channel']}测试发送成功"
+                if ok_single
+                else f"{single['channel']}测试失败：{single['message']}"
+            )
+            return {"ok": ok_single, "message": top_msg, "results": [single]}
 
-        # 6. 钉钉机器人
-        dt_url = str(notify_cfg.get("dingtalk_webhook") or "").strip()
-        if dt_url:
-            if not _is_valid_http_url(dt_url):
-                results.append({"channel": "钉钉机器人", "ok": False, "message": "回调地址格式无效，须以 http:// 或 https:// 开头"})
-            else:
-                try:
-                    secret = str(notify_cfg.get("dingtalk_secret") or "").strip()
-                    target_url = dt_url
-                    if secret:
-                        ts = str(int(time.time() * 1000))
-                        sign_raw = f"{ts}\n{secret}".encode("utf-8")
-                        sign = urllib.parse.quote_plus(
-                            base64.b64encode(hmac.new(secret.encode("utf-8"), sign_raw, hashlib.sha256).digest())
-                        )
-                        sep = "&" if "?" in target_url else "?"
-                        target_url = f"{target_url}{sep}timestamp={ts}&sign={sign}"
-                    r = sess.post(
-                        target_url,
-                        json={"msgtype": "text", "text": {"content": f"{title}\n\n{body}"}},
-                        timeout=15,
-                    )
-                    d = _safe_json_dict(r)
-                    ok = d.get("errcode") == 0
-                    results.append(
-                        {"channel": "钉钉机器人", "ok": ok, "message": str(d.get("errmsg") or f"状态码 {r.status_code}")[:80]}
-                    )
-                except Exception as exc:
-                    results.append({"channel": "钉钉机器人", "ok": False, "message": str(exc)[:80]})
+        results = []
+        for ch_key in NOTIFY_CHANNEL_LABELS:
+            item = _test_one(ch_key, sess)
+            if item is not None:
+                results.append(item)
 
     if not results:
         return {"ok": False, "message": "尚未配置任何推送渠道，请先保存至少一个通道的密钥", "results": []}
@@ -1389,6 +1750,12 @@ class RunManager:
             else:
                 env.pop(env_key, None)
 
+        # 电报通知由面板侧直接发送（不注入引擎子进程环境），但非空密钥与代理须纳入日志脱敏清单
+        for tg_field in ("telegram_bot_token", "telegram_proxy"):
+            tg_secret = str(notify.get(tg_field) or "").strip()
+            if tg_secret and len(tg_secret) >= 8:
+                extra_secrets.append(tg_secret)
+
         timeout_sec = max(300, int(opts.get("run_timeout_minutes", 45)) * 60)
         return cmd, env, timeout_sec, extra_secrets
 
@@ -1499,6 +1866,41 @@ class RunManager:
                 self.store.sync_back_from_engine_state(selected_keys, parsed["account_results"])
             except Exception as exc:
                 full_log += f"\n[{now_str()}] [面板告警] 回写令牌保险库异常：{exc}"
+
+            # 面板侧电报战报自动推送闭环（仅全流程与补签模式按策略触发，只读查询与手动刷新令牌始终静默）
+            if mode not in ("query", "refresh"):
+                try:
+                    latest_notify = self.store.load_config().get("notify") or {}
+                    tg_tok = str(latest_notify.get("telegram_bot_token") or "").strip()
+                    tg_chat = str(latest_notify.get("telegram_chat_id") or "").strip()
+                    policy = str(latest_notify.get("policy") or "fail").strip().lower()
+                    if (tg_tok or tg_chat) and should_trigger_run_telegram(
+                        mode, policy, parsed.get("overall_status", "failed")
+                    ):
+                        rpt_title, rpt_body = build_run_telegram_report(mode, parsed, duration)
+                        tg_res = send_telegram_message(latest_notify, rpt_title, rpt_body)
+                        tg_secrets = [
+                            s
+                            for s in (tg_tok, str(latest_notify.get("telegram_proxy") or "").strip())
+                            if s and len(s) >= 8
+                        ]
+                        safe_receipt = sanitize_log_line(
+                            str(tg_res.get("message") or ""),
+                            extra_secrets=extra_secrets + tg_secrets,
+                        )
+                        if tg_res.get("ok"):
+                            notice_line = f"[{now_str()}] [面板通知] Telegram 机器人推送已送达（{safe_receipt}）"
+                        else:
+                            notice_line = f"[{now_str()}] [面板告警] Telegram 机器人推送未送达：{safe_receipt}"
+                        with self._state_lock:
+                            self._append_live_line_locked(notice_line)
+                        full_log += f"\n{notice_line}"
+                except Exception as exc:
+                    safe_tg_err = sanitize_log_line(str(exc), extra_secrets=extra_secrets)
+                    err_line = f"[{now_str()}] [面板告警] Telegram 机器人推送执行异常：{safe_tg_err}"
+                    with self._state_lock:
+                        self._append_live_line_locked(err_line)
+                    full_log += f"\n{err_line}"
 
             try:
                 self.store.finish_run(

@@ -152,6 +152,10 @@ DEFAULT_CONFIG = {
     },
     "notify": {
         "policy": "fail",
+        "telegram_bot_token": "",
+        "telegram_chat_id": "",
+        "telegram_api_base": "",
+        "telegram_proxy": "",
         "pushplus_token": "",
         "bark_url": "",
         "wxpusher_app_token": "",
@@ -165,6 +169,10 @@ DEFAULT_CONFIG = {
 
 # 敏感配置字段名集合（接口返回前端时统一脱敏）
 NOTIFY_SECRET_FIELDS = {
+    "telegram_bot_token",
+    "telegram_chat_id",
+    "telegram_api_base",
+    "telegram_proxy",
     "pushplus_token",
     "bark_url",
     "wxpusher_app_token",
@@ -179,7 +187,15 @@ NOTIFY_SECRET_FIELDS = {
 NOTIFY_STRICT_URL_FIELDS = {
     "bark_url": "苹果端推送地址",
     "dingtalk_webhook": "钉钉机器人回调地址",
+    "telegram_api_base": "电报机器人自定义接口地址",
 }
+
+# 电报机器人令牌与接收会话格式校验正则
+TELEGRAM_BOT_TOKEN_RE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{20,}$")
+TELEGRAM_INT_CHAT_RE = re.compile(r"^-?[1-9]\d{0,19}$")
+TELEGRAM_GROUP_CHAT_RE = re.compile(r"^-[1-9]\d{0,19}$")
+TELEGRAM_USERNAME_RE = re.compile(r"^@[A-Za-z][A-Za-z0-9_]{3,63}$")
+TELEGRAM_THREAD_ID_RE = re.compile(r"^[1-9]\d{0,12}$")
 
 
 def now_shanghai() -> datetime.datetime:
@@ -203,12 +219,35 @@ def mask_phone(phone: str) -> str:
 
 
 def mask_secret_preview(value: str) -> str:
-    """把通知密钥脱敏为首尾可见的摘要，绝不返回原文。"""
+    """把通知密钥、短会话编号或反代地址脱敏为首尾可辨识的安全摘要，绝不返回原文。"""
     text = str(value or "").strip()
     if not text:
         return ""
-    if len(text) <= 8:
-        return "*" * len(text)
+    if "://" in text:
+        try:
+            parsed = urllib.parse.urlsplit(text)
+            scheme = parsed.scheme.lower()
+            if scheme and parsed.netloc:
+                netloc = parsed.netloc
+                if "@" in netloc:
+                    netloc = netloc.rsplit("@", 1)[-1]
+                rest = netloc + (parsed.path or "")
+                if parsed.query:
+                    rest += "?" + parsed.query
+                if len(rest) <= 4:
+                    return f"{scheme}://****"
+                if len(rest) <= 10:
+                    return f"{scheme}://{rest[:2]}****{rest[-2:]}"
+                return f"{scheme}://{rest[:4]}****{rest[-4:]}"
+        except Exception:
+            pass
+    n = len(text)
+    if n <= 3:
+        return "*" * n
+    if n <= 6:
+        return f"{text[:1]}****{text[-1:]}"
+    if n <= 11:
+        return f"{text[:2]}****{text[-2:]}"
     return f"{text[:4]}****{text[-4:]}"
 
 
@@ -280,9 +319,78 @@ def _parse_float_in_range(raw, default: float, min_val: float, max_val: float, l
 
 def _validate_http_url(url: str, label: str) -> None:
     """校验推送回调地址必须为合法的 http 或 https 地址。"""
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if any(ch.isspace() for ch in str(url or "")):
+        raise ValueError(f"{label}格式不正确，不能包含空格或空白字符")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        raise ValueError(f"{label}格式不正确，端口号无效")
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"{label}格式不正确，须以 http:// 或 https:// 开头并包含有效主机名")
+
+
+def _validate_proxy_url(url: str, label: str = "电报机器人代理地址") -> None:
+    """校验代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头并包含有效主机名。"""
+    if any(ch.isspace() for ch in str(url or "")):
+        raise ValueError(f"{label}格式不正确，不能包含空格或空白字符")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        raise ValueError(f"{label}格式不正确，端口号无效")
+    if (
+        parsed.scheme.lower() not in ("http", "https", "socks5", "socks5h")
+        or not parsed.netloc
+        or not parsed.hostname
+    ):
+        raise ValueError(
+            f"{label}格式不正确，须以 http://、https://、socks5:// 或 socks5h:// 开头并包含有效主机名"
+        )
+
+
+def parse_telegram_targets(raw_chat_id: str) -> list:
+    """解析并严格校验电报接收会话目标，返回去重后的 (chat_id, message_thread_id_or_None) 列表。"""
+    raw = str(raw_chat_id or "").strip()
+    if not raw:
+        raise ValueError("电报接收会话编号不能为空")
+    tokens = [seg.strip() for seg in re.split(r"[,;，；\s]+", raw) if seg.strip()]
+    if not tokens:
+        raise ValueError("电报接收会话编号不能为空")
+
+    targets = []
+    seen = set()
+    for item in tokens:
+        thread_id = None
+        if ":" in item or "/" in item:
+            parts = re.split(r"[:/]", item)
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise ValueError(
+                    f"电报接收会话编号格式不正确（{item[:40]}），超级群话题格式应为「-100群组编号:话题编号」"
+                )
+            chat_part, thread_part = parts[0].strip(), parts[1].strip()
+            if not (TELEGRAM_GROUP_CHAT_RE.match(chat_part) or TELEGRAM_USERNAME_RE.match(chat_part)):
+                raise ValueError(
+                    f"电报话题所属群组编号格式不正确（{item[:40]}），群组须为负整数（如 -100...）或 @频道用户名"
+                )
+            if not TELEGRAM_THREAD_ID_RE.match(thread_part):
+                raise ValueError(
+                    f"电报话题编号格式不正确（{item[:40]}），话题编号须为正整数"
+                )
+            chat_id = chat_part
+            thread_id = int(thread_part)
+        else:
+            if not (TELEGRAM_INT_CHAT_RE.match(item) or TELEGRAM_USERNAME_RE.match(item)):
+                raise ValueError(
+                    f"电报接收会话编号格式不正确（{item[:40]}），请填写数字编号、-100 群组编号、@频道用户名或 群组编号:话题编号"
+                )
+            chat_id = item
+
+        pair = (chat_id, thread_id)
+        if pair not in seen:
+            seen.add(pair)
+            targets.append(pair)
+    return targets
 
 
 def _validate_account_key(phone: str) -> str:
@@ -1251,6 +1359,7 @@ class PanelStore:
             "fields": {},
         }
         channel_checks = [
+            ("telegram", bool(notify_raw.get("telegram_bot_token") and notify_raw.get("telegram_chat_id"))),
             ("pushplus", bool(notify_raw.get("pushplus_token"))),
             ("bark", bool(notify_raw.get("bark_url"))),
             ("wxpusher", bool(notify_raw.get("wxpusher_app_token") and notify_raw.get("wxpusher_uid"))),
@@ -1380,6 +1489,13 @@ class PanelStore:
                     raise ValueError(f"通知配置项（{field}）长度超限")
                 if field in NOTIFY_STRICT_URL_FIELDS:
                     _validate_http_url(val, NOTIFY_STRICT_URL_FIELDS[field])
+                elif field == "telegram_bot_token":
+                    if not TELEGRAM_BOT_TOKEN_RE.match(val):
+                        raise ValueError("电报机器人令牌格式不正确，应为 BotFather 签发的「数字编号:密钥」格式")
+                elif field == "telegram_chat_id":
+                    parse_telegram_targets(val)
+                elif field == "telegram_proxy":
+                    _validate_proxy_url(val, "电报机器人代理地址")
                 elif field == "wecom_webhook" and ("://" in val or val.lower().startswith("http")):
                     _validate_http_url(val, "企业微信机器人回调地址")
                 validated_updates[field] = val

@@ -250,6 +250,8 @@ def make_handler(app: PanelApp):
             self._body_consumed = True
             if len(raw) < length:
                 return None, "请求体传输不完整", HTTPStatus.BAD_REQUEST
+            if not raw.strip():
+                return {}, "", HTTPStatus.OK
             try:
                 parsed = json.loads(raw.decode("utf-8"))
             except Exception:
@@ -933,8 +935,16 @@ def make_handler(app: PanelApp):
                 return
 
             if path == "/api/notify/test":
+                raw_ch = body.get("channel")
+                if raw_ch is not None and not isinstance(raw_ch, str):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "message": "推送渠道参数格式不正确", "results": []},
+                    )
+                    return
+                channel = str(raw_ch or "").strip().lower()
                 notify_cfg = app.store.load_config().get("notify") or {}
-                res = send_direct_test_notification(notify_cfg)
+                res = send_direct_test_notification(notify_cfg, target_channel=channel)
                 self._send_json(HTTPStatus.OK if res["ok"] else HTTPStatus.BAD_REQUEST, res)
                 return
 

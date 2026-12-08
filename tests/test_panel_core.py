@@ -33,10 +33,14 @@ from panel.login_client import (
 )
 from panel.runner import (
     MAX_LIVE_LINES,
+    NOTIFY_CHANNEL_LABELS,
     RunManager,
+    _parse_telegram_targets,
+    build_run_telegram_report,
     parse_run_output,
     sanitize_log_line,
     send_direct_test_notification,
+    send_telegram_message,
 )
 from panel.scheduler import ScheduleManager
 from panel.server import PanelApp, create_server
@@ -46,6 +50,7 @@ from panel.storage import (
     TZ_SHANGHAI,
     _atomic_write_json,
     inspect_token_meta,
+    mask_secret_preview,
     now_shanghai,
     parse_credential_lines,
     parse_credential_payload,
@@ -1683,3 +1688,408 @@ def test_http_accounts_import_preview_conflict_and_multi_format_export(tmp_path)
         server.shutdown()
         app.runner.shutdown(timeout=5.0)
         server.server_close()
+
+
+# ---------------- 7. 电报机器人通知、单渠道测试与签到战报闭环测试 ----------------
+
+
+def test_telegram_storage_config_validation_and_mask_preview(tmp_path):
+    """验证电报 4 项配置校验规则、多目标与话题解析、清空策略及短会话/反代地址脱敏预览。"""
+    store = PanelStore(str(tmp_path / "data"))
+    fake_tg_tok = "123456789:AAH_FAKE_TG_TOKEN_TEST_ONLY_0000"
+
+    # 1. 非法机器人令牌、非法会话编号、非法反代地址、非法代理地址必须抛清晰中文 ValueError
+    with pytest.raises(ValueError, match="电报机器人令牌格式不正确"):
+        store.update_notify_config({"policy": "fail", "telegram_bot_token": "bad-token-format"})
+    with pytest.raises(ValueError, match="电报机器人令牌格式不正确"):
+        store.update_notify_config({"policy": "fail", "telegram_bot_token": "123:too_short"})
+
+    for bad_chat in ("not_a_chat_id", "@12", "-100123456:0", "-100123456:abc", "-100123:1:2", "12345678:9"):
+        with pytest.raises(ValueError, match="电报"):
+            store.update_notify_config({"policy": "fail", "telegram_chat_id": bad_chat})
+
+    with pytest.raises(ValueError, match="电报机器人自定义接口地址"):
+        store.update_notify_config({"policy": "fail", "telegram_api_base": "ftp://tg.example.test"})
+    with pytest.raises(ValueError, match="电报机器人代理地址"):
+        store.update_notify_config({"policy": "fail", "telegram_proxy": "ftp://127.0.0.1:21"})
+    with pytest.raises(ValueError, match="电报机器人代理地址"):
+        store.update_notify_config({"policy": "fail", "telegram_proxy": "http://127.0.0.1:badport"})
+
+    # 2. 半配置时 configured_channels 不应把 telegram 算作就绪，补齐后才算就绪
+    pub_half = store.update_notify_config({"policy": "fail", "telegram_bot_token": fake_tg_tok})
+    assert "telegram" not in pub_half["configured_channels"]
+    assert pub_half["fields"]["telegram_bot_token"]["configured"] is True
+    assert fake_tg_tok not in json.dumps(pub_half, ensure_ascii=False)
+
+    mixed_chats = "123456, -1001234567890，@fake_channel_01；-1009876543210:12 -1009876543210/34 123456"
+    targets = _parse_telegram_targets(mixed_chats)
+    assert targets == [
+        ("123456", None),
+        ("-1001234567890", None),
+        ("@fake_channel_01", None),
+        ("-1009876543210", 12),
+        ("-1009876543210", 34),
+    ]
+
+    pub_full = store.update_notify_config(
+        {
+            "policy": "always",
+            "telegram_chat_id": mixed_chats,
+            "telegram_api_base": "https://tg-worker.example.test",
+            "telegram_proxy": "socks5h://127.0.0.1:1080",
+        }
+    )
+    assert "telegram" in pub_full["configured_channels"]
+    assert pub_full["fields"]["telegram_api_base"]["configured"] is True
+    assert pub_full["fields"]["telegram_proxy"]["configured"] is True
+
+    # 3. clear_fields 清空指定电报字段
+    pub_cleared = store.update_notify_config(
+        {"policy": "fail", "clear_fields": ["telegram_bot_token", "telegram_proxy"]}
+    )
+    assert "telegram" not in pub_cleared["configured_channels"]
+    assert pub_cleared["fields"]["telegram_bot_token"]["configured"] is False
+    assert pub_cleared["fields"]["telegram_proxy"]["configured"] is False
+    assert pub_cleared["fields"]["telegram_chat_id"]["configured"] is True
+
+    # 4. mask_secret_preview 对短 chat_id、反代 URL 与带凭据代理 URL 的安全脱敏校验
+    assert mask_secret_preview("") == ""
+    assert mask_secret_preview("123") == "***"
+    assert mask_secret_preview("654321") == "6****1"
+    assert mask_secret_preview("123456789") == "12****89"
+    assert mask_secret_preview("-1001234567890") == "-100****7890"
+    api_prev = mask_secret_preview("https://tg-worker.example.com")
+    assert api_prev.startswith("https://tg-w") and api_prev.endswith(".com") and "example" not in api_prev
+    proxy_prev = mask_secret_preview("socks5h://proxyuser:FAKE_PROXY_SECRET@198.51.100.8:1080")
+    assert "proxyuser" not in proxy_prev and "FAKE_PROXY_SECRET" not in proxy_prev
+    assert proxy_prev.startswith("socks5h://198.") and proxy_prev.endswith("1080")
+
+
+def test_telegram_url_token_sanitization_and_subprocess_extra_secrets(tmp_path):
+    """验证任何异常日志中的 /bot<token>/ 路径与代理凭据均被强制脱敏，且子进程不暴露 TG 令牌环境变量。"""
+    fake_tg_tok = "987654321:AAH_FAKE_URL_LEAK_TOKEN_TEST_ONLY_999"
+    fake_proxy = "socks5h://u1:FAKE_PASS_999@127.0.0.1:1080"
+    raw_err = (
+        f"HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries exceeded with url: "
+        f"/bot{fake_tg_tok}/sendMessage and encoded /bot987654321%3AAAH_FAKE_URL_LEAK_TOKEN_TEST_ONLY_999/getMe "
+        f"via {fake_proxy} raw_tok={fake_tg_tok}"
+    )
+    safe = sanitize_log_line(raw_err, extra_secrets=[fake_tg_tok, fake_proxy])
+    assert fake_tg_tok not in safe
+    assert "AAH_FAKE_URL_LEAK_TOKEN_TEST_ONLY_999" not in safe
+    assert "FAKE_PASS_999" not in safe
+    assert "bot***[已脱敏]***" in safe
+
+    store = PanelStore(str(tmp_path / "data"))
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    (engine_dir / "workbuddy_daily.py").write_text("# -*- coding: utf-8 -*-\n", encoding="utf-8")
+    store.update_notify_config(
+        {
+            "policy": "fail",
+            "telegram_bot_token": fake_tg_tok,
+            "telegram_chat_id": "12345678",
+            "telegram_proxy": "http://127.0.0.1:7890",
+        }
+    )
+    runner = RunManager(store, str(engine_dir))
+    _cmd, env, _timeout, extra_secrets = runner._build_subprocess_cmd_and_env("full")
+    assert fake_tg_tok in extra_secrets
+    assert "http://127.0.0.1:7890" in extra_secrets
+    assert fake_tg_tok not in json.dumps(env, ensure_ascii=False)
+
+
+def _start_local_tg_stub():
+    """启动本地轻量 Telegram Bot API 模拟桩，记录收到的每次请求并返回可控响应。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    state = {"requests": [], "next_responses": []}
+
+    class TgStubHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = {}
+            state["requests"].append({"path": self.path, "body": body})
+            if state["next_responses"]:
+                code, payload = state["next_responses"].pop(0)
+            else:
+                code, payload = 200, {"ok": True, "result": {"message_id": 100 + len(state["requests"])}}
+            out = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), TgStubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}", state
+
+
+def test_send_telegram_message_with_local_http_stub_and_error_redaction():
+    """验证电报多会话与超级群话题投递、反代 /bot 后缀剥离、HTML 转义截断、防假绿与网络报错强制脱敏。"""
+    fake_tok = "123456789:AAH_FAKE_STUB_TOKEN_TEST_ONLY_1111"
+
+    # 1. 未配置与半配置提示
+    r_empty = send_telegram_message({}, "标题", "正文")
+    assert r_empty["configured"] is False and r_empty["ok"] is False
+    r_half = send_telegram_message({"telegram_bot_token": fake_tok}, "标题", "正文")
+    assert r_half["configured"] is True and r_half["ok"] is False and "同时填写" in r_half["message"]
+
+    srv, base_url, state = _start_local_tg_stub()
+    try:
+        # 2. 多目标（私聊 + 超级群话题）+ 末尾误带 /bot/ 自动剥离 + HTML 特殊符号转义 + 超长截断
+        huge_body = "告警摘要：<令牌已脱敏> & <script>alert(1)</script>\n" + ("测试行内容" * 900)
+        cfg = {
+            "telegram_bot_token": fake_tok,
+            "telegram_chat_id": "12345678, -10099887766:42",
+            "telegram_api_base": f"{base_url}/bot/",
+        }
+        res_ok = send_telegram_message(cfg, "签到告警 <测试>", huge_body)
+        assert res_ok["ok"] is True
+        assert "2/2" in res_ok["message"]
+        assert len(state["requests"]) == 2
+        req1, req2 = state["requests"][0], state["requests"][1]
+        assert req1["path"] == f"/bot{fake_tok}/sendMessage"
+        assert req1["body"]["chat_id"] == "12345678"
+        assert "message_thread_id" not in req1["body"]
+        assert req2["body"]["chat_id"] == "-10099887766"
+        assert req2["body"]["message_thread_id"] == 42
+        sent_text = req1["body"]["text"]
+        assert len(sent_text) <= 3900
+        assert sent_text.startswith("<b>签到告警 &lt;测试&gt;</b>")
+        assert "&lt;令牌已脱敏&gt; &amp; &lt;script&gt;" in sent_text
+        assert "内容超长已截断" in sent_text
+
+        # 3. HTTP 200 但 ok=false 严禁假绿
+        state["next_responses"].append((200, {"ok": False, "description": "Bad Request: chat not found"}))
+        res_fail = send_telegram_message(
+            {"telegram_bot_token": fake_tok, "telegram_chat_id": "12345678", "telegram_api_base": base_url},
+            "标题",
+            "正文",
+        )
+        assert res_fail["ok"] is False
+        assert "chat not found" in res_fail["message"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4. 模拟代理参数透传与网络异常中包含完整 /bot<token>/sendMessage 时的彻底脱敏
+    captured_proxies = {}
+
+    def _boom_post(_self, url, **kwargs):
+        captured_proxies.update(kwargs.get("proxies") or {})
+        raise requests.ConnectionError(f"Failed to connect URL {url} (connection refused)")
+
+    with patch("panel.runner.requests.Session.post", new=_boom_post):
+        res_exc = send_telegram_message(
+            {
+                "telegram_bot_token": fake_tok,
+                "telegram_chat_id": "12345678",
+                "telegram_proxy": "socks5h://127.0.0.1:1080",
+            },
+            "标题",
+            "正文",
+        )
+    assert captured_proxies == {"http": "socks5h://127.0.0.1:1080", "https": "socks5h://127.0.0.1:1080"}
+    assert res_exc["ok"] is False
+    assert fake_tok not in res_exc["message"]
+    assert "AAH_FAKE_STUB_TOKEN_TEST_ONLY_1111" not in res_exc["message"]
+    assert "bot***[已脱敏]***" in res_exc["message"]
+
+
+def test_send_direct_test_notification_single_channel_and_http_endpoint(tmp_path):
+    """验证 7 大推送渠道键名契约、单渠道定向测试、半配置防静默提示与 HTTP /api/notify/test 接口。"""
+    assert set(NOTIFY_CHANNEL_LABELS.keys()) == {
+        "telegram",
+        "wecom",
+        "dingtalk",
+        "pushplus",
+        "wxpusher",
+        "bark",
+        "serverchan",
+    }
+
+    # 1. 未知渠道与未保存配置的单渠道测试
+    r_unknown = send_direct_test_notification({}, target_channel="unknown_chan")
+    assert r_unknown["ok"] is False and "未知的推送渠道标识" in r_unknown["message"]
+
+    r_unconf = send_direct_test_notification({}, target_channel="telegram")
+    assert r_unconf["ok"] is False
+    assert "尚未保存配置" in r_unconf["message"]
+    assert r_unconf["results"][0]["key"] == "telegram"
+
+    # 2. wxpusher 半配置（仅填其一）在单渠道与全量测试中均须报错提示而非静默
+    r_wx_half = send_direct_test_notification({"wxpusher_app_token": "AT_FAKE_ONLY"}, target_channel="wxpusher")
+    assert r_wx_half["ok"] is False and "同时填写" in r_wx_half["results"][0]["message"]
+    r_all_half = send_direct_test_notification({"wxpusher_uid": "UID_FAKE_ONLY"})
+    assert r_all_half["ok"] is False and r_all_half["results"][0]["key"] == "wxpusher"
+
+    # 3. 真实 HTTP 接口验证空请求体、{} 与 {"channel": "telegram"} 单渠道隔离测试
+    tg_srv, tg_base, tg_state = _start_local_tg_stub()
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    (engine_dir / "workbuddy_daily.py").write_text("# -*- coding: utf-8 -*-\n", encoding="utf-8")
+    app = PanelApp(data_dir=str(tmp_path / "data"), engine_dir=str(engine_dir))
+    app.auth.set_password("NotifyHttpPass_2026!")
+
+    server = create_server(app, "127.0.0.1", 0)
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    hdr = {"X-Requested-With": "fetch"}
+    fake_tok = "123456789:AAH_FAKE_HTTP_TEST_TOKEN_00001"
+    try:
+        with requests.Session() as sess:
+            sess.trust_env = False
+            assert sess.post(f"{base}/api/notify/test", headers=hdr, json={"channel": "telegram"}, timeout=5).status_code == 401
+            assert sess.post(f"{base}/api/auth/login", headers=hdr, json={"password": "NotifyHttpPass_2026!"}, timeout=5).status_code == 200
+
+            # 未配置时单测 telegram 返回 400
+            r_pre = sess.post(f"{base}/api/notify/test", headers=hdr, json={"channel": "telegram"}, timeout=5)
+            assert r_pre.status_code == 400 and "尚未保存配置" in r_pre.json()["message"]
+
+            # 保存 telegram 配置 + 一个故意无效端口的 bark_url，验证单独测试 telegram 时不会去请求 bark
+            r_save = sess.put(
+                f"{base}/api/config/notify",
+                headers=hdr,
+                json={
+                    "policy": "fail",
+                    "telegram_bot_token": fake_tok,
+                    "telegram_chat_id": "88886666",
+                    "telegram_api_base": tg_base,
+                    "bark_url": "http://127.0.0.1:9/FAKE_BARK_KEY",
+                },
+                timeout=5,
+            )
+            assert r_save.status_code == 200
+            assert "telegram" in r_save.json()["notify"]["configured_channels"]
+
+            # 单渠道测试 {"channel": "telegram"} 应 200 全绿且只返回 1 条结果
+            r_single = sess.post(f"{base}/api/notify/test", headers=hdr, json={"channel": "telegram"}, timeout=5)
+            assert r_single.status_code == 200
+            d_single = r_single.json()
+            assert d_single["ok"] is True
+            assert len(d_single["results"]) == 1 and d_single["results"][0]["key"] == "telegram"
+            assert len(tg_state["requests"]) == 1
+
+            # 空请求体（无 JSON 载荷）测试全部已配置渠道（telegram 成功 + bark 失败 -> ok_any=True, 2 条结果）
+            r_empty_body = sess.post(f"{base}/api/notify/test", headers=hdr, data=b"", timeout=10)
+            assert r_empty_body.status_code == 200
+            d_all = r_empty_body.json()
+            assert len(d_all["results"]) == 2
+            keys_returned = {x["key"] for x in d_all["results"]}
+            assert keys_returned == {"telegram", "bark"}
+    finally:
+        server.shutdown()
+        app.runner.shutdown(timeout=5.0)
+        server.server_close()
+        tg_srv.shutdown()
+        tg_srv.server_close()
+
+
+def test_runner_telegram_auto_report_policies_and_log_receipt(tmp_path):
+    """端到端验证签到任务完成后按 fail / always / off / query 策略自动推送脱敏电报战报并记录日志回执。"""
+    tg_srv, tg_base, tg_state = _start_local_tg_stub()
+    data_dir = tmp_path / "data"
+    engine_dir = tmp_path / "engine"
+    engine_dir.mkdir()
+    flag_file = tmp_path / "should_fail.txt"
+    flag_file.write_text("0", encoding="utf-8")
+
+    # 模拟引擎脚本：flag=1 时输出 401 凭据失效，flag=0 时输出积分与成长成功日志
+    fake_engine_code = (
+        "# -*- coding: utf-8 -*-\n"
+        '"""全能签到脚本 v3.56"""\n'
+        "from pathlib import Path\n"
+        f"flag = Path(r'{str(flag_file)}').read_text(encoding='utf-8').strip()\n"
+        "if flag == '1':\n"
+        "    print('[08:00:01][账号1]   ❌ 凭据失效（HTTP 401）：AT/RT 已过期或被轮换', flush=True)\n"
+        "else:\n"
+        "    print('[08:00:01][账号1] ╭─ 👤 账号1  13*******88', flush=True)\n"
+        "    print('[08:00:02][账号1] 💰 积分: 剩余积分合计2580.5', flush=True)\n"
+        "    print('[08:00:03][账号1] 🌱 成长: 等级3 签到连签12天 活跃连签8天 能量4', flush=True)\n"
+        "    print('[08:00:04][账号1] 🏁 13*******88: 桌面成长任务完成10/10 等级3 剩余: 无', flush=True)\n"
+    )
+    (engine_dir / "workbuddy_daily.py").write_text(fake_engine_code, encoding="utf-8")
+
+    store = PanelStore(str(data_dir))
+    raw_phone = "13800000088"
+    fake_at = make_fake_jwt(typ="Bearer", user=raw_phone, tag="tg_run_at")
+    fake_rt = make_fake_jwt(typ="Offline", user=raw_phone, tag="tg_run_rt")
+    fake_tg_tok = "123456789:AAH_FAKE_RUNNER_REPORT_TOKEN_8888"
+    store.upsert_account(raw_phone, fake_at, fake_rt, remark="电报闭环号", enabled=True)
+    store.update_notify_config(
+        {
+            "policy": "fail",
+            "telegram_bot_token": fake_tg_tok,
+            "telegram_chat_id": "-10011223344:7",
+            "telegram_api_base": tg_base,
+        }
+    )
+    runner = RunManager(store, str(engine_dir))
+
+    def _run_and_wait(mode: str) -> dict:
+        ok, payload, code = runner.start_run(trigger_type="manual", mode=mode)
+        assert ok is True and code == 202
+        rid = payload["run_id"]
+        deadline = time.monotonic() + 10.0
+        while runner.is_run_active(rid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not runner.is_run_active(rid)
+        return store.get_run_detail(rid)
+
+    try:
+        # 1. policy=fail 且任务成功 -> 不推送
+        d1 = _run_and_wait("full")
+        assert d1["status"] == "success"
+        assert len(tg_state["requests"]) == 0
+
+        # 2. policy=fail 且账号 401 失败 -> 自动触发推送且日志落库回执、零敏感信息泄漏
+        flag_file.write_text("1", encoding="utf-8")
+        d2 = _run_and_wait("full")
+        assert d2["status"] == "failed"
+        assert len(tg_state["requests"]) == 1
+        sent_fail = tg_state["requests"][0]["body"]
+        assert sent_fail["chat_id"] == "-10011223344" and sent_fail["message_thread_id"] == 7
+        assert "执行失败" in sent_fail["text"] and "全流程签到" in sent_fail["text"]
+        assert "138****88" in sent_fail["text"] and "凭据失效" in sent_fail["text"]
+        for secret_val in (raw_phone, fake_at, fake_rt, fake_tg_tok, "eyJ"):
+            assert secret_val not in sent_fail["text"]
+        assert "[面板通知] Telegram 机器人推送已送达" in d2["log_text"]
+        assert fake_tg_tok not in d2["log_text"]
+
+        # 3. policy=always 且任务成功 -> 自动触发推送（包含积分与连签战报）
+        flag_file.write_text("0", encoding="utf-8")
+        store.update_notify_config({"policy": "always"})
+        d3 = _run_and_wait("full")
+        assert d3["status"] == "success"
+        assert len(tg_state["requests"]) == 2
+        sent_ok = tg_state["requests"][1]["body"]["text"]
+        assert "全部成功" in sent_ok and "2580.5" in sent_ok and "连签 12 天" in sent_ok
+        assert raw_phone not in sent_ok
+
+        # 4. mode=query 即使在 policy=always 下也必须保持静默不推送
+        d4 = _run_and_wait("query")
+        assert d4["status"] == "success"
+        assert len(tg_state["requests"]) == 2
+
+        # 5. policy=off 即使任务失败也不推送
+        flag_file.write_text("1", encoding="utf-8")
+        store.update_notify_config({"policy": "off"})
+        d5 = _run_and_wait("full")
+        assert d5["status"] == "failed"
+        assert len(tg_state["requests"]) == 2
+    finally:
+        runner.shutdown(timeout=5.0)
+        tg_srv.shutdown()
+        tg_srv.server_close()

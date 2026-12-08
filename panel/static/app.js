@@ -40,15 +40,207 @@
     paused: "badge-muted",
   };
 
-  const NOTIFY_FIELD_DEFS = [
-    ["pushplus_token", "微信推送令牌（PushPlus）", "粘贴微信推送令牌"],
-    ["bark_url", "苹果端推送地址（Bark）", "例如：https://api.day.app/你的密钥"],
-    ["wxpusher_app_token", "WxPusher 应用令牌", "填写应用令牌"],
-    ["wxpusher_uid", "WxPusher 接收者编号", "多个编号可用逗号分隔"],
-    ["serverchan_sendkey", "Server 酱发送密钥", "填写发送密钥"],
-    ["wecom_webhook", "企业微信机器人回调地址", "填写群机器人完整回调地址"],
-    ["dingtalk_webhook", "钉钉机器人回调地址", "填写钉钉机器人回调地址"],
-    ["dingtalk_secret", "钉钉机器人加签密钥（可选）", "开启加签时填写"],
+  const WEEKDAY_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+  // 纯矢量线性与双色调几何图标库（严禁使用表情符号充当界面图标）
+  const UI_ICONS = {
+    eyeOpen: '<svg class="ico ico-eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+    eyeOff: '<svg class="ico ico-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>',
+    sendMini: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>',
+    checkCircle: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>',
+    xCircle: '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
+    checkMini: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
+    xMini: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    tag: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>',
+    sparkle: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+    key: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>',
+    shield: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>',
+    clock: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    pulse: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+    globe: '<svg class="ico-mini" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg>',
+    chevronDown: '<svg class="notify-sub-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>',
+    chTelegram: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.5 3.5 2.7 10.8c-.8.3-.8 1.4.1 1.7l4.7 1.5 1.8 5.4c.3.8 1.3 1 1.9.4l2.7-2.6 4.8 3.5c.7.5 1.7.1 1.9-.8L22.8 4.8c.2-.9-.5-1.6-1.3-1.3Z"/><path d="m7.5 14 10.5-7.2"/></svg>',
+    chWecom: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4c0-1.1.9-2 2-2h8a2 2 0 0 1 2 2v5Z"/><path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1"/></svg>',
+    chDingtalk: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+    chPushplus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>',
+    chWxpusher: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2.5"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
+    chBark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
+    chServerchan: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>',
+  };
+
+  // 分组式 7 大推送渠道结构化定义（与后端 storage.py / runner.py 契约严格锁定）
+  const NOTIFY_CHANNEL_DEFS = [
+    {
+      key: "telegram",
+      title: "Telegram 机器人（电报通知）",
+      recommendTag: "面板原生直推",
+      desc: "签到异常告警与每日积分连签战报直推私聊、群组超级话题或频道",
+      icon: "chTelegram",
+      tone: "tone-sky",
+      featured: true,
+      requiredKeys: ["telegram_bot_token", "telegram_chat_id"],
+      allKeys: ["telegram_bot_token", "telegram_chat_id", "telegram_api_base", "telegram_proxy"],
+      mainFields: [
+        {
+          key: "telegram_bot_token",
+          label: "机器人令牌（Bot Token）",
+          reqText: "必填",
+          secret: true,
+          toggleable: true,
+          placeholder: "粘贴 @BotFather 签发的机器人令牌，如 123456:AAH...",
+        },
+        {
+          key: "telegram_chat_id",
+          label: "接收会话编号（Chat ID）",
+          reqText: "必填",
+          secret: false,
+          toggleable: true,
+          placeholder: "私聊数字 ID、-100 群组 ID 或 @频道，多个用逗号分隔",
+        },
+      ],
+      subFields: [
+        {
+          key: "telegram_api_base",
+          label: "自定义接口反代地址",
+          reqText: "可选",
+          secret: false,
+          toggleable: false,
+          placeholder: "如 https://tg-api.你的域名.com（免代理直连）",
+        },
+        {
+          key: "telegram_proxy",
+          label: "HTTP / SOCKS5 代理地址",
+          reqText: "可选",
+          secret: true,
+          toggleable: true,
+          placeholder: "如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080",
+        },
+      ],
+    },
+    {
+      key: "wecom",
+      title: "企业微信群机器人",
+      desc: "通过企微内部群 Webhook 实时推送签到状态与故障告警",
+      icon: "chWecom",
+      tone: "tone-sky",
+      requiredKeys: ["wecom_webhook"],
+      fields: [
+        {
+          key: "wecom_webhook",
+          label: "企业微信机器人回调地址",
+          reqText: "必填",
+          secret: true,
+          toggleable: true,
+          placeholder: "填写企微群机器人完整 Webhook 回调地址",
+        },
+      ],
+    },
+    {
+      key: "dingtalk",
+      title: "钉钉群机器人",
+      desc: "钉钉群自定义机器人回调通知，支持可选 SEC 加签安全校验",
+      icon: "chDingtalk",
+      tone: "tone-sky",
+      requiredKeys: ["dingtalk_webhook"],
+      fields: [
+        {
+          key: "dingtalk_webhook",
+          label: "钉钉机器人回调地址",
+          reqText: "必填",
+          secret: true,
+          toggleable: true,
+          placeholder: "填写钉钉机器人 Webhook 回调地址",
+        },
+        {
+          key: "dingtalk_secret",
+          label: "钉钉机器人加签密钥",
+          reqText: "可选",
+          secret: true,
+          toggleable: true,
+          placeholder: "开启加签安全设置时填写（SEC...）",
+        },
+      ],
+    },
+    {
+      key: "pushplus",
+      title: "微信 PushPlus",
+      desc: "免建群一对一或一对多微信公众号消息直达推送",
+      icon: "chPushplus",
+      tone: "tone-emerald",
+      requiredKeys: ["pushplus_token"],
+      fields: [
+        {
+          key: "pushplus_token",
+          label: "PushPlus 推送令牌",
+          reqText: "必填",
+          secret: true,
+          toggleable: true,
+          placeholder: "粘贴 PushPlus 个人或群组推送令牌",
+        },
+      ],
+    },
+    {
+      key: "wxpusher",
+      title: "微信 WxPusher",
+      desc: "应用级微信服务号实时消息投递，支持逗号分隔多接收者",
+      icon: "chWxpusher",
+      tone: "tone-emerald",
+      requiredKeys: ["wxpusher_app_token", "wxpusher_uid"],
+      fields: [
+        {
+          key: "wxpusher_app_token",
+          label: "应用令牌（AppToken）",
+          reqText: "必填",
+          secret: true,
+          toggleable: true,
+          placeholder: "填写 AT_ 开头的应用令牌",
+        },
+        {
+          key: "wxpusher_uid",
+          label: "接收者编号（UID）",
+          reqText: "必填",
+          secret: false,
+          toggleable: true,
+          placeholder: "UID_...，多个编号可用逗号分隔",
+        },
+      ],
+    },
+    {
+      key: "bark",
+      title: "苹果端 Bark",
+      desc: "iOS / macOS 设备系统级原生即时通知推送",
+      icon: "chBark",
+      tone: "tone-amber",
+      requiredKeys: ["bark_url"],
+      fields: [
+        {
+          key: "bark_url",
+          label: "Bark 推送地址",
+          reqText: "必填",
+          secret: true,
+          toggleable: true,
+          placeholder: "例如：https://api.day.app/你的密钥",
+        },
+      ],
+    },
+    {
+      key: "serverchan",
+      title: "Server 酱",
+      desc: "Turbo 版微信服务号与多通道轻量告警转发服务",
+      icon: "chServerchan",
+      tone: "tone-emerald",
+      requiredKeys: ["serverchan_sendkey"],
+      fields: [
+        {
+          key: "serverchan_sendkey",
+          label: "SendKey 发送密钥",
+          reqText: "必填",
+          secret: true,
+          toggleable: true,
+          placeholder: "填写 SCT 开头的发送密钥",
+        },
+      ],
+    },
   ];
 
   // 与后端默认三档对齐的推荐调度方案（北京时间）
@@ -197,6 +389,7 @@
     modalTriggerEl: null,
     confirmCallback: null,
     remarkTargetId: null,
+    notifyBusy: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -317,11 +510,13 @@
     const mm = bj.getMinutes();
     const ss = bj.getSeconds();
     const pad = (x) => (x < 10 ? "0" + x : String(x));
+    const dateText = pad(bj.getMonth() + 1) + "月" + pad(bj.getDate()) + "日 · " + WEEKDAY_CN[bj.getDay()];
     return {
       hh,
       mm,
       ss,
       text: pad(hh) + ":" + pad(mm) + ":" + pad(ss),
+      dateText,
       minuteOfDay: hh * 60 + mm,
     };
   }
@@ -685,6 +880,8 @@
       const p = getBeijingDateParts();
       const el = $("live-beijing-clock");
       if (el) el.textContent = p.text;
+      const dateEl = $("live-beijing-date");
+      if (dateEl && dateEl.textContent !== p.dateText) dateEl.textContent = p.dateText;
       // 跨分钟自动刷新 24 小时时间轴的「此刻」指针位置
       if (p.minuteOfDay !== state.lastTimelineMinute) {
         state.lastTimelineMinute = p.minuteOfDay;
@@ -1011,7 +1208,10 @@
     const engVer = (data.engine && data.engine.script_version) || "未知";
     $("sidebar-version").textContent = "面板 v" + data.version + " · 引擎 " + engVer;
     const navCnt = $("nav-badge-accounts");
-    if (navCnt) navCnt.textContent = String((data.stats && data.stats.total_accounts) || 0);
+    const totalAcc = (data.stats && data.stats.total_accounts != null)
+      ? data.stats.total_accounts
+      : ((Array.isArray(data.accounts) && data.accounts.length) || 0);
+    if (navCnt) navCnt.textContent = String(totalAcc);
 
     const sch = data.scheduler || {};
     const dot = $("sidebar-next-badge");
@@ -1209,14 +1409,17 @@
           '      <div class="account-avatar ' + escapeHtml(acc.health) + '">' + escapeHtml(avatarTxt) + "</div>" +
           '      <div class="account-identity-body">' +
           '        <div class="account-phone">' + escapeHtml(acc.masked_phone) + "</div>" +
-          '        <div class="account-remark" title="' + escapeHtml(acc.remark || "未设备注") + '">' + escapeHtml(acc.remark || "未设备注") + "</div>" +
+          '        <div class="account-remark" title="' + escapeHtml(acc.remark || "未设备注") + '">' +
+          UI_ICONS.tag +
+          '          <span>' + escapeHtml(acc.remark || "未设备注") + "</span>" +
+          "        </div>" +
           "      </div>" +
           "    </div>" +
-          '    <span class="badge ' + badgeCls + '">' + escapeHtml(acc.health_label) + "</span>" +
+          '    <span class="badge ' + badgeCls + '"><span class="badge-dot"></span>' + escapeHtml(acc.health_label) + "</span>" +
           "  </div>" +
           '  <div class="account-hero-credit">' +
           "    <div>" + creditsHtml + "</div>" +
-          '    <span class="g-chip">' + escapeHtml(levelVal) + "</span>" +
+          '    <span class="g-chip">' + UI_ICONS.sparkle + "<span>" + escapeHtml(levelVal) + "</span></span>" +
           "  </div>" +
           '  <div class="growth-chips">' +
           '    <span class="g-chip">' + escapeHtml(cStreak) + "</span>" +
@@ -1828,34 +2031,92 @@
 
     updateBatchBar(filtered.map((a) => String(a.id)));
 
+    const renderExpiryChip = (label, iconSvg, meta, warnThreshold) => {
+      const expStr = (meta && meta.exp_str) || "未知";
+      const days = meta && meta.days_left != null ? Number(meta.days_left) : null;
+      const expired = Boolean(meta && meta.expired);
+      let toneCls = "";
+      let valText = expStr;
+      if (days != null && Number.isFinite(days)) {
+        if (expired || days <= 0) {
+          toneCls = " is-danger";
+          valText = expStr !== "未知" ? (expStr.slice(0, 10) + " · 已过期") : "已过期";
+        } else {
+          const shortDate = expStr.length >= 10 ? expStr.slice(0, 10) : expStr;
+          valText = shortDate + "（剩 " + days + " 天）";
+          if (days <= warnThreshold) toneCls = " is-warn";
+        }
+      }
+      return (
+        '<span class="meta-chip' + toneCls + '" title="' + escapeHtml(label + "：" + expStr) + '">' +
+        iconSvg +
+        '<span class="mc-k">' + escapeHtml(label) + "</span>" +
+        '<span class="mc-v">' + escapeHtml(valText) + "</span>" +
+        "</span>"
+      );
+    };
+
     wrap.innerHTML = filtered
       .map((acc) => {
         const idStr = String(acc.id);
-        const checked = state.selectedAccountIds.has(idStr) ? " checked" : "";
+        const isSelected = state.selectedAccountIds.has(idStr);
+        const checked = isSelected ? " checked" : "";
         const badgeCls = HEALTH_BADGE[acc.health] || "badge-muted";
-        const atExp = (acc.at_meta && acc.at_meta.exp_str) || "未知";
-        const rtExp = (acc.rt_meta && acc.rt_meta.exp_str) || "未知";
         const iss = (acc.at_meta && acc.at_meta.iss) || "未知签发域";
         const avatarTxt = (acc.masked_phone || "??").slice(-2);
-        const rowStateCls = acc.health === "expired" ? " is-expired" : (acc.health === "expiring" ? " is-expiring" : "");
+        const sm = acc.last_summary || {};
+        const hasCredits = sm.credits_num != null && Number.isFinite(Number(sm.credits_num));
+        const levelSuffix = sm.level && sm.level !== "?" ? (" · Lv." + sm.level) : "";
+        const creditPillHtml = hasCredits
+          ? '<span class="credit-inline-pill">' + UI_ICONS.sparkle + "<span>" + escapeHtml(formatNumber(sm.credits_num) + " 积分" + levelSuffix) + "</span></span>"
+          : "";
+        const remarkChipHtml = acc.remark
+          ? '<span class="remark-chip" title="' + escapeHtml("备注：" + acc.remark) + '">' + UI_ICONS.tag + "<span>" + escapeHtml(acc.remark) + "</span></span>"
+          : '<span class="remark-chip is-empty">' + UI_ICONS.tag + "<span>未设备注</span></span>";
+
+        const streakParts = [];
+        if (sm.checkin_streak != null && sm.checkin_streak !== "?") streakParts.push("连签 " + sm.checkin_streak + " 天");
+        if (acc.last_message) streakParts.push(acc.last_message);
+        const summaryVal = streakParts.length ? streakParts.join(" · ") : "待首次执行";
+        const updatedRaw = String(acc.updated || "未知");
+        const updatedShort = updatedRaw.length >= 16 ? updatedRaw.slice(5, 16) : updatedRaw;
+
+        const rowStateCls =
+          (acc.health === "expired" ? " is-expired" : (acc.health === "expiring" ? " is-expiring" : "")) +
+          (isSelected ? " is-selected" : "");
+
         return (
           '<div class="account-manage-row' + rowStateCls + '">' +
           '  <div class="account-identity">' +
           '    <input type="checkbox" class="acc-select-check" data-acc-select="' + escapeHtml(idStr) + '" aria-label="勾选账号 ' + escapeHtml(acc.masked_phone) + '"' + checked + ">" +
           '    <div class="account-avatar ' + escapeHtml(acc.health) + '">' + escapeHtml(avatarTxt) + "</div>" +
-          '    <div class="stack-sm account-identity-body" style="gap:4px">' +
-          '      <div class="btn-group">' +
+          '    <div class="account-identity-body">' +
+          '      <div class="account-title-row">' +
           '        <span class="account-phone">' + escapeHtml(acc.masked_phone) + "</span>" +
-          '        <span class="badge ' + badgeCls + '">' + escapeHtml(acc.health_label) + "</span>" +
-          '        <span class="muted account-remark-inline">' + escapeHtml(acc.remark ? "备注：" + acc.remark : "未设备注") + "</span>" +
+          '        <span class="badge ' + badgeCls + '"><span class="badge-dot"></span>' + escapeHtml(acc.health_label) + "</span>" +
+          remarkChipHtml +
+          creditPillHtml +
           "      </div>" +
-          '      <div class="account-meta-line">访问到期：' + escapeHtml(atExp) + " ｜ 刷新到期：" + escapeHtml(rtExp) + " ｜ 最近轮换：" + escapeHtml(acc.updated || "未知") + "</div>" +
-          '      <div class="account-meta-line">签发域：' + escapeHtml(iss) + " ｜ " + escapeHtml(acc.last_message || "待执行") + "</div>" +
+          '      <div class="account-meta-strip">' +
+          renderExpiryChip("访问到期", UI_ICONS.key, acc.at_meta, 5) +
+          renderExpiryChip("刷新到期", UI_ICONS.shield, acc.rt_meta, 7) +
+          '        <span class="meta-chip" title="' + escapeHtml("最近轮换时间：" + updatedRaw) + '">' +
+          UI_ICONS.clock +
+          '          <span class="mc-k">最近轮换</span>' +
+          '          <span class="mc-v">' + escapeHtml(updatedShort) + "</span>" +
+          "        </span>" +
+          '        <span class="meta-chip" title="' + escapeHtml("签发域：" + iss + " ｜ 状态：" + summaryVal) + '">' +
+          UI_ICONS.pulse +
+          '          <span class="mc-k">状态摘要</span>' +
+          '          <span class="mc-v">' + escapeHtml(summaryVal) + "</span>" +
+          "        </span>" +
+          "      </div>" +
           "    </div>" +
           "  </div>" +
-          '  <div class="btn-group">' +
+          '  <div class="account-actions-group">' +
           '    <button type="button" class="btn btn-xs btn-primary" data-acc-run="full" data-acc-id="' + escapeHtml(idStr) + '">立即签到</button>' +
           '    <button type="button" class="btn btn-xs btn-secondary" data-acc-refresh="' + escapeHtml(idStr) + '">立即续期</button>' +
+          '    <span class="action-divider" aria-hidden="true"></span>' +
           '    <button type="button" class="btn btn-xs btn-ghost" data-acc-copy="' + escapeHtml(idStr) + '">复制摘要</button>' +
           '    <button type="button" class="btn btn-xs btn-ghost" data-acc-remark="' + escapeHtml(idStr) + '" data-cur-remark="' + escapeHtml(acc.remark || "") + '" data-acc-masked="' + escapeHtml(acc.masked_phone) + '">改备注</button>' +
           '    <button type="button" class="btn btn-xs btn-ghost" data-acc-toggle="' + escapeHtml(idStr) + '" data-cur-enabled="' + (acc.enabled ? "1" : "0") + '">' +
@@ -1994,26 +2255,302 @@
     });
   }
 
+  function evaluateNotifyChannelStatus(chDef, fieldsMap) {
+    const allKeys = chDef.allKeys || (chDef.fields || []).map((f) => f.key);
+    const reqKeys = chDef.requiredKeys || [];
+    const reqDone = reqKeys.filter((k) => fieldsMap[k] && fieldsMap[k].configured).length;
+    const anyDone = allKeys.some((k) => fieldsMap[k] && fieldsMap[k].configured);
+    if (reqKeys.length > 0 && reqDone === reqKeys.length) {
+      return { state: "configured", label: "已配置", badgeCls: "badge-ok", cardCls: " is-configured" };
+    }
+    if (anyDone) {
+      return { state: "partial", label: "待补全", badgeCls: "badge-warn", cardCls: " is-partial" };
+    }
+    return {
+      state: "empty",
+      label: chDef.featured ? "待配置" : "未配置",
+      badgeCls: "badge-muted",
+      cardCls: "",
+    };
+  }
+
+  function renderSingleNotifyField(fDef, fieldsMap) {
+    const info = fieldsMap[fDef.key] || { configured: false, preview: "" };
+    const inputType = fDef.secret ? "password" : "text";
+    const initPressed = inputType === "text" ? "true" : "false";
+    const initAriaLabel = inputType === "text" ? "隐藏内容" : "显示密钥";
+    const placeholderText = info.configured
+      ? "留空保持原配置，填入新值将覆盖"
+      : (fDef.placeholder || "请输入配置内容");
+    const previewHtml = info.configured
+      ? '<span class="notify-preview-tag" title="' + escapeHtml("当前已存脱敏摘要：" + info.preview) + '">已存：' + escapeHtml(info.preview) + "</span>"
+      : "";
+    const reqTagHtml = fDef.reqText
+      ? '<span class="notify-req-tag">· ' + escapeHtml(fDef.reqText) + "</span>"
+      : "";
+
+    let inputBlock = "";
+    if (fDef.toggleable !== false) {
+      inputBlock =
+        '<div class="pwd-input-wrap">' +
+        '  <input type="' + inputType + '" autocomplete="off" spellcheck="false" data-notify-input="' + escapeHtml(fDef.key) + '" placeholder="' + escapeHtml(placeholderText) + '">' +
+        '  <button type="button" class="pwd-eye-btn" data-toggle-notify-eye="1" title="显示或隐藏输入内容" aria-label="' + initAriaLabel + '" aria-pressed="' + initPressed + '">' +
+        UI_ICONS.eyeOpen +
+        UI_ICONS.eyeOff +
+        "  </button>" +
+        "</div>";
+    } else {
+      inputBlock =
+        '<input type="text" autocomplete="off" spellcheck="false" data-notify-input="' + escapeHtml(fDef.key) + '" placeholder="' + escapeHtml(placeholderText) + '">';
+    }
+
+    const clearHtml = info.configured
+      ? '<div class="notify-clear-row">' +
+        '  <label class="toggle-switch toggle-sm">' +
+        '    <input type="checkbox" data-notify-clear="' + escapeHtml(fDef.key) + '">' +
+        '    <span class="toggle-track"></span>' +
+        '    <span class="toggle-label muted">保存时清空此项</span>' +
+        "  </label>" +
+        "</div>"
+      : "";
+
+    return (
+      '<div class="notify-field-box">' +
+      '  <div class="notify-field-head">' +
+      '    <span>' + escapeHtml(fDef.label) + reqTagHtml + "</span>" +
+      previewHtml +
+      "  </div>" +
+      inputBlock +
+      clearHtml +
+      "</div>"
+    );
+  }
+
   function renderNotifyForm(notify) {
     setNotifyPolicyUI(notify.policy || "fail");
     const grid = $("notify-fields-grid");
+    const summaryEl = $("notify-enabled-summary");
     const fields = notify.fields || {};
-    grid.innerHTML = NOTIFY_FIELD_DEFS.map(([key, label, placeholder]) => {
-      const info = fields[key] || { configured: false, preview: "" };
-      const statusHtml = info.configured
-        ? '<span class="badge badge-ok">已配置：' + escapeHtml(info.preview) + "</span>"
-        : '<span class="badge badge-muted">未配置</span>';
+
+    let configuredChannels = 0;
+    let partialChannels = 0;
+
+    const cardsHtml = NOTIFY_CHANNEL_DEFS.map((ch) => {
+      const st = evaluateNotifyChannelStatus(ch, fields);
+      if (st.state === "configured") configuredChannels += 1;
+      else if (st.state === "partial") partialChannels += 1;
+
+      const iconSvg = UI_ICONS[ch.icon] || UI_ICONS.chPushplus;
+      const recTagHtml = ch.recommendTag
+        ? '<span class="ch-recommend-tag">' + escapeHtml(ch.recommendTag) + "</span>"
+        : "";
+      const headHtml =
+        '<div class="notify-ch-head">' +
+        '  <div class="notify-ch-identity">' +
+        '    <div class="ch-icon-box ' + escapeHtml(ch.tone || "") + '">' + iconSvg + "</div>" +
+        '    <div class="ch-title-wrap">' +
+        '      <div class="ch-title-line"><h4>' + escapeHtml(ch.title) + "</h4>" + recTagHtml + "</div>" +
+        '      <p class="ch-desc">' + escapeHtml(ch.desc) + "</p>" +
+        "    </div>" +
+        "  </div>" +
+        '  <div class="notify-ch-actions">' +
+        '    <span class="badge ' + st.badgeCls + '"><span class="badge-dot"></span>' + escapeHtml(st.label) + "</span>" +
+        '    <button type="button" class="btn btn-xs btn-secondary notify-single-test-btn" data-test-channel="' + escapeHtml(ch.key) + '">' +
+        UI_ICONS.sendMini +
+        '      <span>单独测试</span>' +
+        "    </button>" +
+        "  </div>" +
+        "</div>";
+
+      if (ch.featured && ch.key === "telegram") {
+        const subConfiguredCnt = (ch.subFields || []).filter((f) => fields[f.key] && fields[f.key].configured).length;
+        const subOpenAttr = subConfiguredCnt > 0 ? " open" : "";
+        const subHintText = subConfiguredCnt > 0
+          ? ("已启用 " + subConfiguredCnt + " 项网络加速配置")
+          : "Cloudflare Worker 免代理直连 / 本地代理";
+
+        return (
+          '<article class="notify-channel-card is-featured' + st.cardCls + '" data-channel-card="' + escapeHtml(ch.key) + '">' +
+          headHtml +
+          '  <div class="notify-fields-2col">' +
+          (ch.mainFields || []).map((f) => renderSingleNotifyField(f, fields)).join("") +
+          "  </div>" +
+          '  <details class="notify-sub-collapse"' + subOpenAttr + ">" +
+          "    <summary>" +
+          '      <span class="notify-sub-summary-left">' + UI_ICONS.globe + "<span>国内网络加速与代理（可选）</span></span>" +
+          '      <span class="notify-sub-summary-right"><span>' + escapeHtml(subHintText) + "</span>" + UI_ICONS.chevronDown + "</span>" +
+          "    </summary>" +
+          '    <div class="notify-sub-body notify-fields-2col">' +
+          (ch.subFields || []).map((f) => renderSingleNotifyField(f, fields)).join("") +
+          "    </div>" +
+          "  </details>" +
+          '  <div class="notify-tg-guide" aria-label="电报机器人三步快速接入指引">' +
+          '    <div class="tg-step-item"><span class="tg-step-num">1</span><span>私聊 <code>@BotFather</code> 发送 <code>/newbot</code> 创建机器人并复制令牌</span></div>' +
+          '    <div class="tg-step-item"><span class="tg-step-num">2</span><span>先向机器人发条消息激活会话，再找 <code>@userinfobot</code> 获取数字会话 ID（话题填 <code>-100群号:话题ID</code>）</span></div>' +
+          '    <div class="tg-step-item"><span class="tg-step-num">3</span><span>点击下方「保存推送配置」，或直接点右上角「单独测试」自动保存并校验送达</span></div>' +
+          "  </div>" +
+          "</article>"
+        );
+      }
+
+      const fieldList = ch.fields || [];
+      const fieldsWrapCls = fieldList.length >= 2 ? "notify-fields-2col" : "notify-fields-stack";
       return (
-        '<div class="notify-field-box">' +
-        '  <div class="notify-field-head"><span>' + escapeHtml(label) + "</span>" + statusHtml + "</div>" +
-        '  <input type="password" autocomplete="off" data-notify-input="' + escapeHtml(key) + '" placeholder="' +
-        escapeHtml(info.configured ? "留空保持原配置，填入新值将覆盖" : placeholder) + '">' +
-        (info.configured
-          ? '<label class="toggle-switch"><input type="checkbox" data-notify-clear="' + escapeHtml(key) + '"><span class="toggle-track"></span><span class="toggle-label muted">保存时清空此项</span></label>'
-          : "") +
-        "</div>"
+        '<article class="notify-channel-card' + st.cardCls + '" data-channel-card="' + escapeHtml(ch.key) + '">' +
+        headHtml +
+        '  <div class="' + fieldsWrapCls + '">' +
+        fieldList.map((f) => renderSingleNotifyField(f, fields)).join("") +
+        "  </div>" +
+        "</article>"
       );
     }).join("");
+
+    if (grid) grid.innerHTML = cardsHtml;
+    if (summaryEl) {
+      summaryEl.textContent =
+        "已启用 " + configuredChannels + " / " + NOTIFY_CHANNEL_DEFS.length + " 个渠道" +
+        (partialChannels > 0 ? ("（" + partialChannels + " 个待补全）") : "");
+      summaryEl.classList.toggle("has-active", configuredChannels > 0);
+    }
+  }
+
+  function collectNotifyFormPayload() {
+    const policyVal = ($("notify-policy") && $("notify-policy").value) || "fail";
+    const payload = { policy: policyVal, clear_fields: [] };
+    let hasFieldInput = false;
+    document.querySelectorAll("[data-notify-input]").forEach((el) => {
+      const val = el.value.trim();
+      if (val) {
+        payload[el.dataset.notifyInput] = val;
+        hasFieldInput = true;
+      }
+    });
+    document.querySelectorAll("[data-notify-clear]").forEach((el) => {
+      if (el.checked) {
+        payload.clear_fields.push(el.dataset.notifyClear);
+        hasFieldInput = true;
+      }
+    });
+    const savedPolicy = (state.config && state.config.notify && state.config.notify.policy) || "fail";
+    const hasPolicyChange = Boolean(state.config && state.config.notify && policyVal !== savedPolicy);
+    return {
+      payload,
+      hasFieldInput,
+      hasUnsavedChanges: hasFieldInput || hasPolicyChange,
+    };
+  }
+
+  function renderNotifyTestResult(resData, autoSaved) {
+    const box = $("notify-test-result");
+    if (!box) return;
+    const ok = Boolean(resData && resData.ok);
+    const msg = (resData && resData.message) || (ok ? "测试通知已送达" : "推送测试未通过");
+    const results = Array.isArray(resData && resData.results) ? resData.results : [];
+    const autoSavedBadge = autoSaved
+      ? '<span class="badge badge-ok"><span class="badge-dot"></span>已自动保存新配置</span>'
+      : "";
+
+    const listHtml = results.length
+      ? '<div class="notify-result-list">' +
+        results.map((item) => {
+          const itemOk = Boolean(item.ok);
+          return (
+            '<div class="notify-result-item ' + (itemOk ? "is-item-ok" : "is-item-fail") + '">' +
+            '  <div class="notify-res-left">' +
+            '    <span class="notify-res-ico">' + (itemOk ? UI_ICONS.checkMini : UI_ICONS.xMini) + "</span>" +
+            '    <strong>' + escapeHtml(item.channel || item.key || "通知渠道") + "</strong>" +
+            '    <span class="badge ' + (itemOk ? "badge-ok" : "badge-danger") + '">' + (itemOk ? "已送达" : "未通过") + "</span>" +
+            "  </div>" +
+            '  <span class="notify-res-msg">' + escapeHtml(item.message || (itemOk ? "发送成功" : "投递失败")) + "</span>" +
+            "</div>"
+          );
+        }).join("") +
+        "</div>"
+      : "";
+
+    box.className = "notify-result-host";
+    box.innerHTML =
+      '<div class="notify-result-panel ' + (ok ? "is-ok" : "is-fail") + '">' +
+      '  <div class="notify-result-head">' +
+      '    <span class="notify-result-title">' + (ok ? UI_ICONS.checkCircle : UI_ICONS.xCircle) + "<span>" + escapeHtml(msg) + "</span></span>" +
+      autoSavedBadge +
+      "  </div>" +
+      listHtml +
+      "</div>";
+    box.classList.remove("hidden");
+  }
+
+  async function runNotifyTest(targetChannel, triggerBtn) {
+    if (state.notifyBusy) return;
+    state.notifyBusy = true;
+    const box = $("notify-test-result");
+    const draft = collectNotifyFormPayload();
+    let autoSaved = false;
+
+    const setBtnBusy = (btn, busy, text) => {
+      if (!btn || !btn.isConnected) return;
+      if (busy) {
+        btn.dataset.origHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.classList.add("is-loading");
+        btn.textContent = text;
+      } else {
+        btn.classList.remove("is-loading");
+        if (btn.dataset.origHtml) {
+          btn.innerHTML = btn.dataset.origHtml;
+          delete btn.dataset.origHtml;
+        }
+        btn.disabled = false;
+      }
+    };
+
+    let activeBtn = triggerBtn;
+    setBtnBusy(activeBtn, true, draft.hasFieldInput ? "保存并测试..." : "测试中...");
+
+    try {
+      if (draft.hasFieldInput || draft.hasUnsavedChanges) {
+        if (draft.hasFieldInput) {
+          showToast("检测到新填写的密钥尚未保存，正在先自动保存再发送测试...");
+        }
+        if (box) {
+          box.className = "notify-result-host";
+          box.innerHTML =
+            '<div class="notify-result-panel">' +
+            '  <div class="notify-result-head"><span class="notify-result-title"><span>正在先自动保存最新推送配置并连接渠道测试...</span></span></div>' +
+            "</div>";
+          box.classList.remove("hidden");
+        }
+        const saveRes = await api("/api/config/notify", { method: "PUT", body: draft.payload });
+        autoSaved = draft.hasFieldInput;
+        if (!state.config) state.config = {};
+        state.config.notify = saveRes.notify || {};
+        renderNotifyForm(saveRes.notify || {});
+        loadOverview(true).catch(() => {});
+        // 若原按钮属于被重建的渠道卡片，将加载态无缝衔接到新卡片对应按钮上
+        if (targetChannel) {
+          activeBtn = document.querySelector('[data-test-channel="' + targetChannel + '"]');
+          setBtnBusy(activeBtn, true, "发送测试中...");
+        }
+      } else if (box) {
+        box.classList.add("hidden");
+      }
+
+      const body = targetChannel ? { channel: targetChannel } : {};
+      const res = await api("/api/notify/test", { method: "POST", body: body });
+      renderNotifyTestResult(res, autoSaved);
+      showToast(res.message || "测试通知已发送", !res.ok);
+    } catch (e) {
+      if (e && e.data && Array.isArray(e.data.results)) {
+        renderNotifyTestResult(e.data, autoSaved);
+      } else {
+        renderNotifyTestResult({ ok: false, message: e.message || "推送测试失败", results: [] }, autoSaved);
+      }
+      showToast(e.message || "推送测试未通过", true);
+    } finally {
+      setBtnBusy(triggerBtn, false);
+      if (activeBtn && activeBtn !== triggerBtn) setBtnBusy(activeBtn, false);
+      state.notifyBusy = false;
+    }
   }
 
   function renderEngineInfo(eng) {
@@ -2397,13 +2934,16 @@
     $("btn-theme-toggle").onclick = toggleTheme;
     $("btn-login-theme").onclick = toggleTheme;
 
+    const togglePasswordField = (inp, btn, hideLabel, showLabel) => {
+      if (!inp || !btn) return;
+      const toPlain = inp.type === "password";
+      inp.type = toPlain ? "text" : "password";
+      btn.setAttribute("aria-pressed", toPlain ? "true" : "false");
+      btn.setAttribute("aria-label", toPlain ? (hideLabel || "隐藏密码") : (showLabel || "显示密码"));
+    };
+
     $("btn-toggle-pwd").onclick = () => {
-      const inp = $("login-password");
-      const btn = $("btn-toggle-pwd");
-      const showing = inp.type === "password";
-      inp.type = showing ? "text" : "password";
-      btn.setAttribute("aria-pressed", showing ? "true" : "false");
-      btn.setAttribute("aria-label", showing ? "隐藏密码" : "显示密码");
+      togglePasswordField($("login-password"), $("btn-toggle-pwd"), "隐藏密码", "显示密码");
     };
 
     $("login-form").addEventListener("submit", async (ev) => {
@@ -3048,6 +3588,21 @@
     document.body.addEventListener("click", async (ev) => {
       const btn = ev.target.closest("button");
       if (!btn || btn.disabled) return;
+      if (btn.dataset.togglePwdTarget) {
+        const targetInp = $(btn.dataset.togglePwdTarget);
+        togglePasswordField(targetInp, btn, "隐藏密码", "显示密码");
+        return;
+      }
+      if (btn.dataset.toggleNotifyEye) {
+        const wrap = btn.closest(".pwd-input-wrap");
+        const targetInp = wrap && wrap.querySelector("input");
+        togglePasswordField(targetInp, btn, "隐藏内容", "显示密钥");
+        return;
+      }
+      if (btn.dataset.testChannel) {
+        runNotifyTest(btn.dataset.testChannel, btn);
+        return;
+      }
       if (btn.dataset.resetOvFilter) {
         setOverviewAccountFilter("all");
         return;
@@ -3235,18 +3790,14 @@
     // 通知配置保存与测试
     $("notify-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      const payload = { policy: $("notify-policy").value, clear_fields: [] };
-      document.querySelectorAll("[data-notify-input]").forEach((el) => {
-        const val = el.value.trim();
-        if (val) payload[el.dataset.notifyInput] = val;
-      });
-      document.querySelectorAll("[data-notify-clear]").forEach((el) => {
-        if (el.checked) payload.clear_fields.push(el.dataset.notifyClear);
-      });
+      if (state.notifyBusy) return;
+      const draft = collectNotifyFormPayload();
       await withBusyButton($("btn-save-notify"), "保存中...", async () => {
         try {
-          const res = await api("/api/config/notify", { method: "PUT", body: payload });
+          const res = await api("/api/config/notify", { method: "PUT", body: draft.payload });
           showToast(res.message || "推送配置已保存");
+          if (!state.config) state.config = {};
+          state.config.notify = res.notify || {};
           renderNotifyForm(res.notify || {});
           loadOverview(true).catch(() => {});
         } catch (e) {
@@ -3255,23 +3806,7 @@
       });
     });
 
-    $("btn-test-notify").onclick = async () => {
-      const box = $("notify-test-result");
-      box.classList.add("hidden");
-      await withBusyButton($("btn-test-notify"), "发送测试中...", async () => {
-        try {
-          const res = await api("/api/notify/test", { method: "POST", body: {} });
-          const lines = (res.results || []).map((x) => (x.ok ? "成功：" : "失败：") + x.channel + "（" + x.message + "）");
-          box.className = "alert " + (res.ok ? "alert-ok" : "alert-danger");
-          box.textContent = (res.message || "") + (lines.length ? " — " + lines.join("；") : "");
-          box.classList.remove("hidden");
-        } catch (e) {
-          box.className = "alert alert-danger";
-          box.textContent = e.message;
-          box.classList.remove("hidden");
-        }
-      });
-    };
+    $("btn-test-notify").onclick = () => runNotifyTest("", $("btn-test-notify"));
 
     // 上游引擎检查与更新
     $("btn-check-engine").onclick = async () => {
@@ -3354,9 +3889,18 @@
             method: "POST",
             body: { old_password: op, new_password: np },
           });
-          $("pwd-old").value = "";
-          $("pwd-new").value = "";
-          $("pwd-confirm").value = "";
+          ["pwd-old", "pwd-new", "pwd-confirm"].forEach((pid) => {
+            const el = $(pid);
+            if (el) {
+              el.value = "";
+              el.type = "password";
+            }
+            const eye = document.querySelector('[data-toggle-pwd-target="' + pid + '"]');
+            if (eye) {
+              eye.setAttribute("aria-pressed", "false");
+              eye.setAttribute("aria-label", "显示密码");
+            }
+          });
           enterLoginView("密码修改成功，请使用新密码重新登录");
         } catch (e) {
           showToast(e.message, true);
